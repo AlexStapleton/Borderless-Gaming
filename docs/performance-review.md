@@ -1,12 +1,13 @@
 # Borderless Gaming — CPU / performance review
 
-_Date: 2026-12-19 · Scope: everything in `BorderlessGaming/` and `BorderlessGaming.Logic/` at commit `d6a541a` (v9.6.0)_
+_Date: 2026-12-19 · Scope: everything in `BorderlessGaming/` and `BorderlessGaming.Logic/` at commit `d6a541a` (v9.6.0) · Revision 2: see the [change log](#change-log) for what the second pass corrected_
 
 ## How this review was done (and its limits)
 
 - Every source file on the runtime path was read: the background watcher, window
   enumeration, the process model, the borderless routine, the foreground/mute hook, the
-  UI callbacks and the helper utilities.
+  UI callbacks and the helper utilities. Each claim below was then checked again against
+  the code in a second pass.
 - **Nothing has been measured yet.** The app is .NET Framework 4.8 + WinForms + Win32 and
   can't run in the Linux environment this review was done in. Costs below come from reading
   the code and from how the .NET Framework `Process` class and Win32 APIs behave. They are
@@ -16,80 +17,72 @@ _Date: 2026-12-19 · Scope: everything in `BorderlessGaming/` and `BorderlessGam
 ## Summary
 
 The app doesn't do one big expensive thing. It does a lot of medium-cost work **every 3
-seconds, forever**, even when minimized to the tray and nothing has changed. The five
-biggest problems:
+seconds, forever**, even when minimized to the tray and nothing has changed.
 
 | # | Problem | Where | Expected impact |
 |---|---------|-------|-----------------|
-| 1 | Windows of hidden or system processes (Explorer, Chrome, Firefox, Steam, …) are re-examined from scratch on every tick, and each one takes a **full snapshot of every process and thread on the system** | `Native.QueryProcessesWithWindows`, `ProcessWatcher.UpdateProcesses` | **High.** This is most likely the main steady CPU cost |
-| 2 | Reading each window's title starts 2 thread-pool tasks and a 15 ms polling loop; a hung window **permanently ties up a thread** on each tick (it sends `WM_GETTEXT` with no timeout) | `TaskUtilities.StartTaskAndWait`, `Native.GetWindowTitle` | **High.** Constant scheduling churn, plus a growing thread leak when a game stops responding |
-| 3 | Any window whose title changes (FPS counters, browsers, media players) is removed and re-added on each tick. For a favorite, this **re-runs the whole borderless routine** and flickers the taskbar and cursor | `ProcessWatcher.UpdateProcesses` | **High** for affected games, plus a visible behaviour bug |
-| 4 | `O(n²)` loops where each step makes kernel calls (`OpenProcess`, `IsWindow`) | `ProcessWatcher.UpdateProcesses`, `ProcessDetails.WindowHandle` | Medium. Grows quickly with the number of open windows |
-| 5 | The whole design is polling. Windows can send us an event when a window is created, shown, renamed or destroyed | `ProcessWatcher.Watch` | Structural. Fixing it brings idle CPU down to about zero |
+| 1 | Windows of hidden or system processes (Explorer, Chrome, Firefox, Steam, …) are re-examined from scratch on every tick, and each one takes a **full snapshot of every process and thread on the system** | `Native.QueryProcessesWithWindows`, `ProcessWatcher.UpdateProcesses` | **High.** Most likely the main steady CPU cost |
+| 2 | Any window whose title changes (FPS counters, browsers, media players) is removed and re-added on each tick. For a favorite, this **re-runs the whole borderless routine**. With "hide taskbar" on, it also **broadcasts a settings-change message to every window on the system** twice per tick | `ProcessWatcher.UpdateProcesses`, `Manipulation.ToggleWindowsTaskbarVisibility` | **High** for affected games: CPU in *other* processes too, plus visible flicker |
+| 3 | Titles are read with `WM_GETTEXT`, which has no timeout. Each read is wrapped in 2 thread-pool tasks and a 15 ms polling loop. A hung window **ties up one more thread on each tick** | `TaskUtilities.StartTaskAndWait`, `Native.GetWindowTitle` | **High when a window hangs** (thread leak that keeps growing). Low steady CPU otherwise |
+| 4 | Favorites are re-checked on every tick, and "Delay borderless" blocks a thread for 10 s each time | `ProcessWatcher.Watch`, `ProcessWatcher.RemoveBorder` | Medium |
+| 5 | `O(n²)` loops in which each step makes kernel calls (`OpenProcess`, `IsWindow`) | `ProcessWatcher.UpdateProcesses`, `ProcessDetails.WindowHandle` | Low–Medium. Grows with the number of open windows |
+| 6 | The whole design is polling. Windows can send us an event when a window is shown, renamed or destroyed | `ProcessWatcher.Watch` | Structural. Fixing it brings idle CPU down to about zero |
 
-Several correctness bugs turned up along the way. They make the CPU cost worse or less
-predictable (see [Correctness issues found along the way](#correctness-issues-found-along-the-way)).
+The second pass also found **two likely permanent freezes of the app** triggered by the
+Win+F6 hotkey (see [Correctness issues](#correctness-issues-found-along-the-way)).
 
 ---
 
 ## What happens on every tick today
 
 `ProcessWatcher.Watch` (`BorderlessGaming.Logic/Core/ProcessWatcher.cs:57`) loops every 3 s
-(10 s with "slow window detection"). It runs even when the app is minimized to the tray. The
-only exception is when the user has picked **Pause automatic processing** and the window is
-hidden (`ProcessWatcher.cs:172-181`).
+(10 s with "slow window detection"), counting from the *end* of each pass. It runs even
+when the app is minimized to the tray. The only exception is when the user has picked
+**Pause automatic processing** and the window is hidden (`ProcessWatcher.cs:172-181`).
 
 For each tick, with **N** tracked windows, **H** visible windows belonging to hidden/system
 processes, and **F** favorites:
 
 1. **For each tracked window** (`ProcessWatcher.cs:182-205`):
    - `Processes.FindIndex(x => x.WindowHandle == …)` calls the `WindowHandle` getter on up to N
-     items. Each getter call runs `Process.HasExited`, which does
-     `OpenProcess`+`GetExitCodeProcess`+`CloseHandle`, and then `IsWindow`.
-     **That makes N² kernel round trips.**
+     items. Each getter call runs `Process.HasExited` (`OpenProcess`+`GetExitCodeProcess`+`CloseHandle`,
+     because a `Process` from `GetProcessById` keeps no handle) and then `IsWindow`.
+     **That's about N²/2 kernel round trips.**
    - It reads the window title through `TaskUtilities.StartTaskAndWait`: one `Task.Run`, one
-     `Task.Factory.StartNew`, and a `Task.Delay(15)` polling loop. These are awaited one at a
-     time, so a single pass takes **at least ~16 ms per window** of wall time (the timer's
-     resolution) and schedules 2+ thread-pool work items per window.
+     `Task.Factory.StartNew`, and a `Task.Delay(15)` polling loop, awaited one window at a
+     time. That's **wall-clock** time (about 16 ms per window at the default timer
+     resolution, less while a game raises it). The CPU cost is small unless a window hangs
+     (finding #3).
 2. **Enumerating windows** (`Native.cs:418-449`):
    - `EnumWindows` runs **twice**. Every window the first pass (lParam 0) accepts, the second
-     pass (lParam 1) accepts too, so pass 0 is redundant and every normal window ends up in
-     `ptrList` twice.
+     pass (lParam 1) accepts too, so pass 0 is redundant and every captioned window ends up
+     in `ptrList` twice.
    - `windowPtrSet` is a `List<IntPtr>` and `Contains` is O(N). Building it calls the
      `WindowHandle` getter N more times (`ProcessWatcher.cs:229`).
    - **For every candidate window that isn't already tracked, which includes every hidden or
      system-process window on every tick** (`Native.cs:443`):
      - `Process.GetProcessById` calls `EnumProcesses` (lists all PIDs).
-     - `new ProcessDetails(...)` sends `WM_GETTEXT` synchronously to the window
-       (`ProcessDetails.cs:32`). This **can block forever** if the window is hung.
+     - `new ProcessDetails(...)` sends `WM_GETTEXT` to the window with no timeout
+       (`ProcessDetails.cs:32`). This **can block the watcher forever** if that window is hung.
      - Then `ProcessWatcher.cs:210-212` reads `Proc.ProcessName`. In .NET Framework, the first
        `ProcessName` read on a `Process` object calls `NtQuerySystemInformation(SystemProcessInformation)`
-       and parses **every process and every thread on the machine** into managed objects
-       (often thousands of objects and hundreds of KB).
+       and parses **every process and every thread on the machine** into managed objects.
      - Only *after* all of that does `Config.IsHidden` say "skip it". The result is thrown
        away, so the same thing happens again 3 s later.
      - The pid+title duplicate check (`ProcessWatcher.cs:216-217`) is two more O(N) LINQ
        scans per candidate.
      - Each discarded `Process` object is a finalizable `Component`, which adds GC pressure.
 
-   The always-hidden list (`HiddenProcess.cs`) includes `explorer`, `chrome`, `firefox`,
-   `steam`, `origin`, `uplay`, `dwm`, `svchost`… On a normal gaming PC that means **dozens of
-   windows × 2 (the duplicate pass) × a full system snapshot, every 3 seconds**. This is
-   finding #1.
-3. **Matching favorites** (`ProcessWatcher.cs:62-85`): for each of the N tracked windows ×
-   F favorites, `Favorite.Matches` runs. On every match, `RemoveBorder` runs **on each tick,
-   indefinitely**, even after the window is already borderless:
-   - `Manipulation.NeedsDelay` → `GetClassName` twice (`Manipulation.cs:388-394`)
-   - `WindowHasTargetableStyles()` → one more `StartTaskAndWait` (2 tasks + a 15 ms poll)
-   - Regex favorites run `Regex.IsMatch(title, pattern)`, which is parsed again each time it
-     falls out of the regex cache.
-   - If the favorite has **Delay borderless** turned on, `new Task(...).Wait(10s)` runs on a
-     task that is **never started**. It blocks a thread-pool thread for 10 s **on every tick**,
-     then applies the borderless change anyway (`ProcessWatcher.cs:95-100`, also `118-123`
-     and `135-139`).
+   The always-hidden list (`HiddenProcess.cs`) includes `explorer` (taskbar, desktop, folder
+   windows), `chrome`, `firefox`, `steam`, `origin`, `uplay`, `dwm`… On a typical gaming PC,
+   H is probably **somewhere from 5 to 20+ windows**, and each counts **twice**. Every one
+   costs a full system snapshot, every 3 seconds. This is finding #1.
+3. **Matching favorites** (`ProcessWatcher.cs:62-85`): N × F `Favorite.Matches` calls. On
+   every match, `RemoveBorder` runs on each tick, even after the window is already borderless
+   (finding #4).
 4. **UI updates**: each add or remove does **two synchronous** `Control.Invoke` calls (the
-   list update plus the status label with `DateTime.Now`), so the worker thread waits on the
-   UI thread (`MainWindow.cs:208-222`).
+   list update plus the status label), so the worker thread waits on the UI thread
+   (`MainWindow.cs:208-222`).
 
 ## Findings in detail
 
@@ -102,73 +95,109 @@ so they are never skipped. Each one costs `GetProcessById`, `WM_GETTEXT` and
 
 **Fix:**
 - Before building a `ProcessDetails`, get the process name cheaply from the PID:
-  `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageName`. Cache the
-  result in a `Dictionary<int pid, string name>` and drop entries when a PID disappears.
-- Keep a `HashSet<IntPtr>` of handles already rejected (hidden, duplicate or empty). Check it
-  before doing any work, and clear entries when the window is destroyed or the hidden list
-  changes.
+  `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageName` →
+  `Path.GetFileNameWithoutExtension`. Cache the result.
+- Keep a set of windows already rejected (hidden, duplicate or empty) and check it before
+  doing any work.
 - Drop the redundant `EnumWindows(…, 0)` pass, or de-duplicate `ptrList` with a `HashSet`.
 - Dispose `Process` objects that are thrown away.
 
-**Risk:** Low. The behaviour stays the same: the same windows are shown or hidden.
+**Details to get right (added in revision 2):**
+- **PIDs and window handles get reused.** Key the name cache by *(pid, process creation
+  time)* (`GetProcessTimes`), not by pid alone. Key the rejected-window set by
+  *(hwnd, pid)*. Clear the rejected set when the hidden list changes ("Hide this process",
+  "Reset hidden processes").
+- **Some processes refuse `OpenProcess`** (anti-cheat-protected games, some system
+  processes). In that case, fall back to today's `Process.ProcessName` **once** for that
+  process and cache the result.
+- **The name must match exactly as before.** *Process* favorites use an exact,
+  case-sensitive comparison (`Favorite.cs:115`). The new lookup must return the same text as
+  `Process.ProcessName`, including letter case. Test this before shipping. Otherwise a
+  saved favorite could silently stop matching. (Switching to case-insensitive matching would
+  hide the problem, but it changes behaviour, so it would be a separate decision.)
 
-### 2. Getting a window title is very expensive and can leak threads — **High**
+**Risk:** Low, once the details above are handled. The same windows are shown or hidden.
+
+### 2. A title change looks like the window closed — **High (for affected games)**
+
+**Evidence:** `ProcessWatcher.cs:193`: `shouldBePruned = process.WindowTitle != currentTitle`.
+`WindowTitle` is set only once, when the entry is created, so any title change after that
+makes the entry look like a new window. When that happens:
+
+1. The entry is removed. If it was made borderless, `HandlePrunedProcess` shows the taskbar
+   and cursor again (if the favorite hides them).
+2. The same window is discovered again in the same tick as a *new* `ProcessDetails` with
+   `MadeBorderless = false` and the attempt counter reset.
+3. The favorites loop runs the full borderless routine again: `SetWindowLong` ×2,
+   `SetWindowPos`, `ShowWindow(Maximize)`, hide taskbar, hide cursor. For Unreal and
+   GameMaker windows, the delayed path also waits 4 s.
+
+With **Hide Windows taskbar** turned on, steps 1 and 3 each call
+`SystemParametersInfo(SPI_SETWORKAREA, …, SPIF_SENDCHANGE)` once per monitor
+(`Manipulation.cs:467-475` and the hide branch). That **sends `WM_SETTINGCHANGE` to every
+top-level window on the system**. Showing the taskbar again also sends a few hundred
+`WM_MOUSEMOVE` messages to the tray (`RedrawWindowsSystemTrayArea`). Many older games,
+emulators and engines show FPS or level names in their title, so this can happen **on every
+tick**. The cost lands on other programs and on the game itself, not only on Borderless
+Gaming, and the taskbar flickers.
+
+**Fix:** Treat a title change as an *update*. Change `WindowTitle` in place and refresh that
+one list item. Prune only when the process has exited or `IsWindow(hwnd)` is false. If a
+*Title*/*Regex* favorite stops matching after a rename, handle that explicitly. Simplest:
+keep the borderless state, because the window hasn't changed.
+
+**Risk:** Medium. This changes behaviour, so it needs testing with a game whose title changes.
+
+### 3. Window titles: no timeout, overbuilt wrapper, thread leak — **High when a window hangs**
 
 **Evidence:** `TaskUtilities.StartTaskAndWait` (`TaskUtilities.cs:28-71`) wraps a
 microsecond Win32 call in `Task.Run` → `StartNew` → `while(!done) await Task.Delay(15)`. The
 "timeout" cancels only the *token*; the already-running action keeps going. The action is
 `Native.GetWindowTitle` (`Native.cs:217-231`), which uses `SendMessage(WM_GETTEXT)`. That
-**blocks until the target window responds**, so it waits forever on a hung or "Not
-Responding" window. Each tick then strands another thread-pool thread. The pool keeps adding
-threads (about 1 MB of stack each), and CPU and memory climb for as long as the hung game
-stays open.
+**blocks until the target window's thread responds**. If a game stops responding, each tick
+strands another thread-pool thread (about 1 MB of stack each) for as long as the hang lasts,
+and adds 2 s to each pass.
 
-**Fix:** Read the title with `InternalGetWindowText`. It copies the window's stored text
-**without sending any message**, so it can't hang. `GetWindowText` behaves the same way for
-other processes' windows, but its docs say "if the window has a caption", which is ambiguous
-once we've removed `WS_CAPTION`. **Check on a real game** that the title still comes back
-after the window is made borderless. If it doesn't, the fallback is
-`SendMessageTimeout(WM_GETTEXT, SMTO_ABORTIFHUNG | SMTO_BLOCK, 100 ms)`, which is bounded
-and needs no extra thread. Then delete
-the `StartTaskAndWait` wrappers around title and style reads
-(`ProcessWatcher.cs:192`, `ProcessDetails.cs:122-132`, `Native.cs:370`). These are cheap,
-non-blocking `user32` calls and can run inline.
+**Fix (changed in revision 2):** Replace `SendMessage` with
+`SendMessageTimeout(hwnd, WM_GETTEXT, …, SMTO_ABORTIFHUNG, 200 ms)`. With `SMTO_ABORTIFHUNG`,
+the call returns **immediately** for a window that Windows already considers hung, and never
+waits longer than 200 ms otherwise. It still returns **exactly the same text as today**, so
+saved *Title*/*Regex* favorites keep matching. Then delete the `StartTaskAndWait` wrappers
+around title and style reads (`ProcessWatcher.cs:192`, `ProcessDetails.cs:122-132`,
+`Native.cs:370`). They protect nothing once the call has a timeout.
 
-**Risk:** Low. Some apps draw a custom title that differs from the caption text. Those apps
-would see the same value they see in Task Manager, which is the value the favorite matcher
-should be using anyway.
+_Considered and not recommended for this step:_ `GetWindowText`/`InternalGetWindowText` never
+send a message at all, which makes them cheaper. But some programs handle `WM_GETTEXT`
+themselves and return a different title than the stored caption, so switching could break
+existing Title favorites. `InternalGetWindowText` is also documented by Microsoft as not for
+general use. These could be an optional later step, after testing against real favorites.
 
-### 3. A title change looks like the window was closed — **High (for affected games)**
+**Risk:** Low.
 
-**Evidence:** `ProcessWatcher.cs:193`: `shouldBePruned = process.WindowTitle != currentTitle`.
-When a title changes, the entry is removed, `HandlePrunedProcess` restores the taskbar and
-cursor (if the favorite hides them), and the window is rediscovered as a *new* `ProcessDetails` with
-`MadeBorderless = false`. The favorites loop then runs the full borderless routine again
-(`SetWindowLong` ×2, `SetWindowPos`, `ShowWindow(Maximize)`, hide taskbar, hide cursor). Many
-older games, emulators and engines put FPS or level names in their title, so this can happen
-**on every tick**. The result is wasted CPU, window flicker and taskbar flashes.
+### 4. Favorites are re-checked on every tick — **Medium**
 
-**Fix:** Treat a title change as an *update*. Change `WindowTitle` in place and refresh that
-one list item (or re-insert it at the same index). Prune only when the process has exited or
-`IsWindow(hwnd)` is false. If a *Title*/*Regex* favorite stops matching after a rename,
-handle that explicitly.
+**Evidence:** `ProcessWatcher.cs:72-77` calls `RemoveBorder` for every match on every tick:
+- If the favorite has **Delay borderless** turned on, `new Task(...).Wait(10s)` waits on a
+  task that is **never started**, so it always times out. It blocks a thread-pool thread for
+  10 s **on every tick, before** the "already done" check runs. Then it removes the border
+  without any delay (`ProcessWatcher.cs:95-100`, also `118-123` and `135-139`).
+- The "already done" guard inside `MakeWindowBorderless` (`Manipulation.cs:47-53`) runs only
+  *after* `NeedsDelay` (2× `GetClassName`) and costs another `StartTaskAndWait` round trip.
+- Once `MadeBorderlessAttempts > 3`, the code never re-applies for that window, even if the
+  game legitimately resets its styles later. The cap was meant to stop rapid flip-flopping,
+  but it also blocks legitimate re-applies.
 
-**Risk:** Medium. This changes behaviour, so it needs testing with a game whose title changes.
+**Fix:** At the top of the favorites loop, skip right away when `pd.MadeBorderless` and the
+window's styles haven't come back (two inline `GetWindowLong` calls). Make Delay borderless
+an actual `await Task.Delay(10 s)`, applied once per window rather than on every tick.
 
-### 4. A favorite is re-applied on every tick — **Medium**
+_Corrected in revision 2:_ the first version suggested re-applying on
+`EVENT_OBJECT_LOCATIONCHANGE`. That was wrong. A global hook for that event fires on **every
+mouse-cursor and caret movement**, which is the last thing to do on a gaming PC, and there's
+no WinEvent for style changes. Keep the cheap style check instead, or (in phase 4) hook only
+the favorite's process (see #6).
 
-**Evidence:** `ProcessWatcher.cs:72-77` calls `RemoveBorder` for every match on every tick.
-The "already done" guard inside `MakeWindowBorderless` (`Manipulation.cs:47-53`) runs only
-*after* `NeedsDelay` (2× `GetClassName`) and costs a `StartTaskAndWait` round trip. Also,
-once `MadeBorderlessAttempts > 3`, the code never re-applies for that window, even if the
-game legitimately resets its styles later. The cap was meant to stop rapid flip-flopping,
-but it also blocks legitimate re-applies.
-
-**Fix:** Skip right away when `pd.MadeBorderless && !styles have come back`. Do the style
-check inline with two `GetWindowLong` calls. Once the event-driven design (#7) is in place,
-re-apply on `EVENT_OBJECT_LOCATIONCHANGE`/style change for that hwnd instead of polling.
-
-### 5. `O(n²)` scans with a syscall in each step — **Medium**
+### 5. `O(n²)` scans with a syscall in each step — **Low–Medium**
 
 **Evidence:**
 - `ProcessWatcher.cs:184`: `FindIndex` inside `foreach`, and every comparison calls the
@@ -177,104 +206,130 @@ re-apply on `EVENT_OBJECT_LOCATIONCHANGE`/style change for that hwnd instead of 
 - `Native.cs:437`: `List<IntPtr>.Contains`.
 - `ProcessWatcher.cs:216-217`: two LINQ `Select(...).Contains(...)` per candidate.
 
-**Fix:** Key the tracked set by `Dictionary<IntPtr hwnd, ProcessDetails>`. Iterate backwards
-or build a removal list. Keep a raw `Hwnd` field for comparisons, and save the "self-healing"
-getter for the few places that actually need it. Cache `HasExited`: after it returns true it
-can never change. You can also hold one `SafeProcessHandle` per tracked process and use
-`WaitForSingleObject(h, 0)` instead of `OpenProcess` on each check.
+At 30 windows that's a few hundred cheap syscalls per tick, which is small next to #1. It
+matters more on machines with many windows open.
 
-### 6. The foreground hook does heavy work on the UI thread — **Medium/Low**
+**Fix:** Index tracked windows with a dictionary and cache `HasExited` (it can never go from
+true back to false).
 
-**Evidence:** `ForegroundManager.WinEventProc` (`ForegroundManager.cs:27`) runs on **the UI
-thread** for every focus change, because the hook is `WINEVENT_OUTOFCONTEXT` and was
-registered from `Main`. On each focus change it:
-- Builds a `ProcessDetails`: `GetProcessById` and a blocking `WM_GETTEXT`. A hung foreground
-  window can **freeze the Borderless Gaming UI**.
-- Calls `fav.Matches` → `ProcessName` → a whole-system snapshot. This happens only when a
-  *MuteInBackground* favorite is running.
-- Calls `IsMuted`/`MuteProcess`, and each call rebuilds `MMDeviceEnumerator`, the default
-  endpoint and the session manager, and lists every audio session
-  (`VolumeMixer.cs:64`). One focus change can build this COM chain **3–4 times**
-  (`IsMuted` → `UnMuteProcess` → `IsMuted` → `SetApplicationMute`).
+**Detail to get right:** `WindowHandle` heals itself. If the original window is gone, it
+switches to another window of the same process, so a dictionary keyed by handle would go
+stale. Key by the handle the entry was discovered with, and re-key when the getter switches.
 
-**Fix:** Return early when no running favorite has `MuteInBackground`. Use the cached
-pid→name lookup. Get the title with `GetWindowText`. Look up the audio session once per
-event, and cache `IAudioSessionManager2` (refresh it when the default device changes).
+### 6. Polling where events are available — **Structural**
 
-### 7. Polling where events are available — **Structural**
-
-`SetWinEventHook` is already used for focus changes. The same API can send
-`EVENT_OBJECT_CREATE`, `EVENT_OBJECT_SHOW`, `EVENT_OBJECT_DESTROY`, `EVENT_OBJECT_NAMECHANGE`
-(filter to `idObject == OBJID_WINDOW` and top-level `hwnd`). A process-exit
-`WaitHandle` (`Process.EnableRaisingEvents`/`Exited`) covers exits.
+`SetWinEventHook` is already used for focus changes. The same API can report
+`EVENT_OBJECT_SHOW`, `EVENT_OBJECT_DESTROY` and `EVENT_OBJECT_NAMECHANGE`.
 
 **Proposed design:**
 - Do one full `EnumWindows` at startup and on **Full application refresh**.
-- After that, react to window events: add on create/show, update the title on name change,
-  remove on destroy, and check favorites only for the affected hwnd.
+- After that, react to window events: add on show, update the title on name change, remove
+  on destroy, and check favorites only for the affected window.
 - Keep a **slow fallback sweep** (for example every 30–60 s) in case an event is missed.
-- Coalesce bursts of events (a debounce of about 100–250 ms) so a game opening 20 windows at
-  launch causes one pass instead of 20.
+- Coalesce bursts of events (about 100–250 ms) so a game opening 20 windows at launch causes
+  one pass instead of 20.
 
-**Effect:** Idle CPU goes to effectively zero. Favorites also apply *faster* (milliseconds
-after the window appears, instead of up to 3–10 s later). The 10-second "slow window
-detection" setting becomes mostly unnecessary.
+**Details to get right (added in revision 2):**
+- **Name-change events are chatty.** System-wide, they fire for every child control and
+  every clock or tab title. In the callback, drop anything that isn't
+  `idObject == OBJID_WINDOW && idChild == CHILDID_SELF` for a top-level window
+  (`GetAncestor(hwnd, GA_ROOT) == hwnd`), as cheaply as possible.
+- **Never hook `EVENT_OBJECT_LOCATIONCHANGE` system-wide** (it fires on every mouse move).
+  For per-favorite monitoring, `SetWinEventHook` accepts a process ID, so a hook can be
+  limited to just the running game.
+- **These callbacks run on the UI thread** (hooks are delivered to the thread that
+  registered them). Keep the handler tiny and queue the real work.
+- **Process exit:** `Process.Exited` needs a process handle, which a protected game may
+  refuse. Window-destroy events plus the fallback sweep cover that case.
+- **Measure the hooks themselves.** The goal is lower total cost than polling.
+
+**Effect:** Idle CPU goes to effectively zero, and favorites apply in milliseconds instead of
+up to 3–10 s later.
 
 **Risk:** Medium/High. This is the largest change, and some old games create their main
 window in unusual ways, which is why the fallback sweep stays.
 
+### 7. The foreground hook does heavy work on the UI thread — **Medium/Low**
+
+**Evidence:** `ForegroundManager.WinEventProc` (`ForegroundManager.cs:27`) runs on **the UI
+thread** for every focus change, because the hook was registered from `Main`. On each focus
+change it:
+- Builds a `ProcessDetails`: `GetProcessById` and a `WM_GETTEXT` with no timeout. A hung
+  foreground window can **freeze the Borderless Gaming UI**.
+- Calls `fav.Matches` → `ProcessName` → a whole-system snapshot. This happens only when a
+  *MuteInBackground* favorite is running.
+- Calls `IsMuted`/`MuteProcess`. Each call rebuilds `MMDeviceEnumerator`, the default
+  endpoint and the session manager, and lists every audio session (`VolumeMixer.cs:64`).
+  When the mute state changes, that happens **3 times per favorite**
+  (`IsMuted` → `Mute/UnMuteProcess` → `IsMuted` → `SetApplicationMute`).
+
+**Fix:** Return immediately when no running favorite has `MuteInBackground`. Reuse the cheap
+name lookup from #1 and the timeout title read from #3. Look up the audio session once per
+event.
+
 ### 8. Smaller items — **Low**
 
 - `ProcessDetails.ToString()` runs every time the ListBox repaints. With "view all process
-  details" turned on, it calls `GetWindowLong` ×2 and the `WindowHandle` getter (OpenProcess)
-  per item per paint. Compute the display string when the data changes.
+  details" turned on, it calls `GetWindowLong` ×2 and the `WindowHandle` getter per item per
+  paint. Compute the display string when the data changes.
 - `Config.IsHidden` (`Config.cs:96-99`) calls `ToLower()` and runs two linear scans on every
-  call. Use a `HashSet<string>(StringComparer.OrdinalIgnoreCase)` and rebuild it when the
-  hidden list changes.
-- `HandleProcessChange` uses two synchronous `Invoke`s per change. Use one `BeginInvoke` and
-  batch the changes from each pass into one `BeginUpdate`/`EndUpdate`.
+  call. Use a `HashSet<string>` and rebuild it when the hidden list changes.
+- `HandleProcessChange` uses two synchronous `Invoke`s per change. Use `BeginInvoke` and batch
+  each pass's changes into one `BeginUpdate`/`EndUpdate`.
 - `Watch` is `async void` started with `TaskCreationOptions.LongRunning`. The dedicated
   thread exits at the first `await`, so the option does nothing, and any exception that
-  escapes would crash the process. Use `async Task` and actually observe cancellation.
+  escapes would crash the process.
 - **Dead code:** `Windows/Windows.cs` (an unused copy of `QueryProcessesWithWindows`) and
   `Extensions/ProcessExtensions.cs` (a `PerformanceCounter`-based `Parent()`, which is very
-  slow and never called). Both can be deleted.
+  slow and never called).
 
 ## Correctness issues found along the way
 
-These aren't pure CPU issues, but they interact with the fixes above.
-
-1. **Thread-unsafe `List<ProcessDetails>`.** `Refresh()` clears and refills `Processes` from
+1. **Likely freeze: Win+F6 on a window that isn't in the list.** The hotkey handler runs on
+   the UI thread and calls `Task.WaitAll(_watcher.Refresh())` (`MainWindow.cs:1124`).
+   `Refresh()` empties the list, so `UpdateProcesses` treats every window as new, and the
+   callback for each one calls `Control.Invoke` (`CrossThreadExtensions.cs:28`). `Invoke`
+   waits for the UI thread, and the UI thread is waiting for `UpdateProcesses`, so neither
+   can continue. _Repro to confirm:_ focus a window of a hidden program (Chrome, for example)
+   and press Win+F6.
+2. **Likely freeze: Win+F6 on an Unreal or GameMaker game.** `_watcher.RemoveBorder(pd).GetAwaiter().GetResult()`
+   blocks the UI thread (`MainWindow.cs:1139`). For those engines it reaches
+   `await TaskUtilities.WaitAndStartTaskAsync(...)` (`Manipulation.cs:370`). That `await`
+   tries to resume on the UI thread, which is blocked waiting for it. The codebase uses
+   `ConfigureAwait(false)` nowhere. The same pattern exists in the `WindowHandle` getter
+   (`ProcessDetails.cs:58`) when "slow window detection" is on and the getter runs on the UI
+   thread.
+3. **Thread-unsafe `List<ProcessDetails>`.** `Refresh()` clears and refills `Processes` from
    the UI thread while `Watch` is iterating it on a pool thread. `_updateLock` is declared and
    never used. Exceptions this causes are swallowed by `catch { }`.
-2. **"Delay borderless" doesn't delay; it blocks.** The `new Task(...)` is never started, so
-   the 10 s `Wait` always times out and blocks the thread, and the border is then removed
-   anyway (`ProcessWatcher.cs:95-100`).
-3. **Pause automatic processing can't be undone** without restarting the app. Nothing sets
-   `AutoHandleFavorites` back to `true` (`MainWindow.cs:161-164`).
-4. **Static shared state in `GetMainWindowForProcess`.** `GetMainWindowForProcess_Value` is
+4. **"Delay borderless" doesn't delay; it blocks.** See #4.
+5. **Pause automatic processing can't be undone** without restarting the app
+   (`MainWindow.cs:161-164`).
+6. **Static shared state in `GetMainWindowForProcess`.** `GetMainWindowForProcess_Value` is
    a static written from multiple threads, and `GetMainWindowForProcess_Locker` is never
-   used (`Native.cs:55-57`, `361-…`).
-5. **The hotkey handler blocks the UI thread.** `Task.WaitAll(_watcher.Refresh())` and
-   `.GetAwaiter().GetResult()` run inside `WndProc` (`MainWindow.cs:1124`, `1139`). Combined
-   with the blocking `WM_GETTEXT`, the UI can freeze, or deadlock if a continuation needs the
-   UI thread.
+   used (`Native.cs:55-57`).
 
 ## Recommended plan
 
 Ordered so each phase can be shipped and measured on its own, cheapest and safest first.
+_Revision 2 moved thread-safety into phase 1, because the new caches would otherwise be
+shared between threads without protection. It also moved the hotkey freezes earlier._
 
 | Phase | Changes | Findings | Risk |
 |-------|---------|----------|------|
-| **0. Baseline** | Profile the current build (see below) and record idle CPU %, thread count, and allocations per minute | — | None |
-| **1. Quick wins** | `GetWindowText` instead of `WM_GETTEXT`; remove `StartTaskAndWait` around Win32 reads; cheap pid→name lookup and cache; rejected-hwnd cache; single `EnumWindows` pass; `HashSet`/`Dictionary` lookups; skip favorites already applied; dispose discarded `Process` objects; delete dead code | #1, #2, #4, #5, #8 | Low |
-| **2. Correctness** | Title change updates in place; one lock (or single-thread ownership) for `Processes`; fix Delay borderless with a real `await Task.Delay`; make pause reversible; `async Task Watch` | #3, correctness 1–5 | Medium |
-| **3. Foreground/mute** | Early exit, cached audio session manager, one lookup per event | #6 | Low |
-| **4. Event-driven watcher** | WinEvent hooks + debounce + slow fallback sweep | #7 | Medium/High |
+| **0. Baseline** | Profile the current build. Optionally add a few counters (time per tick, number of windows examined, snapshots taken) written to the existing log, so improvements show up without a profiler | — | None |
+| **1. Quick wins + safe foundation** | Make the watcher the **only** code that changes `Processes` (Refresh asks it instead of clearing the list directly) · cheap name lookup + caches (#1, with its details) · one `EnumWindows` pass · `SendMessageTimeout` for titles, and remove `StartTaskAndWait` around Win32 reads (#3) · skip favorites already applied (#4) · dictionary/`HashSet` lookups (#5) · dispose discarded `Process` objects · delete dead code | #1, #3, #4, #5, #8, correctness 3 | Low |
+| **2. Behaviour fixes** | Title change updates in place (#2) · hotkey stops blocking the UI thread (correctness 1–2) · real Delay borderless · reversible pause · `async Task Watch` | #2, correctness 1, 2, 4–6 | Medium |
+| **3. Foreground/mute** | Early exit, one audio lookup per event | #7 | Low |
+| **4. Event-driven watcher** | WinEvent hooks with filtering and debounce + slow fallback sweep | #6 | Medium/High |
+
+If anyone you know uses "Hide Windows taskbar" with a game whose title changes, the
+title-change fix (#2) can be pulled into phase 1 because it has the biggest payoff for them.
+It's in phase 2 only because it changes behaviour.
 
 Expected result after phase 1 (to be confirmed by measurement): per-tick work goes from
 "several full system snapshots + dozens of thread-pool tasks" to "one `EnumWindows` and a
-handful of cheap `user32` calls." Phase 4 removes the periodic work almost entirely.
+handful of cheap `user32` calls."
 
 ## Measurement plan
 
@@ -282,12 +337,35 @@ Run these on Windows with a typical setup: the game running as a favorite, a bro
 Steam open, and Borderless Gaming minimized to the tray. Run them before and after each phase.
 
 1. **Process Explorer / Task Manager:** average CPU % over 5 minutes, thread count, and
-   handle count. Thread count rising over time is the hung-window leak from #2.
+   handle count. Thread count rising over time is the hung-window leak from #3.
 2. **PerfView** (`PerfView collect /CircularMB=500 /ThreadTime`) for 60 s. Look at CPU
    stacks under `ProcessWatcher.UpdateProcesses` and `NtProcessInfoHelper.GetProcessInfos`,
    and at the GC heap allocation view.
 3. **Hung-window test:** open a small test app that blocks its UI thread with
    `Thread.Sleep(Infinite)` after showing a window. Watch the Borderless Gaming thread count
    for 2 minutes.
-4. **Title-change test:** add a favorite for a window whose title updates every second (a
-   test app or a game with an FPS title). Count how often the taskbar or window flickers.
+4. **Title-change test:** add a favorite with "Hide Windows taskbar" for a window whose
+   title updates every second (a test app or a game with an FPS title). Watch for taskbar
+   flicker, and check CPU in *other* processes (Explorer in particular).
+5. **Hotkey freezes:** press Win+F6 on (a) a Chrome window and (b) an Unreal or GameMaker
+   game. Check whether the Borderless Gaming window still responds.
+
+## Change log
+
+**Revision 2 (second pass over every claim):**
+- **New:** two likely UI freezes from the Win+F6 hotkey (correctness 1–2), and the
+  system-wide `WM_SETTINGCHANGE` broadcast caused by the title-change bug with "Hide taskbar"
+  (now #2, moved above the title-read issue).
+- **Severity corrected:** the title-read wrapper (now #3) costs little CPU in steady state.
+  It's high-severity only because of the thread leak when a window hangs. The `O(n²)` scans
+  (#5) went from Medium to Low–Medium. "Dozens" of hidden windows was softened to an
+  estimate of 5–20+.
+- **Fix changed:** titles are now read with `SendMessageTimeout(SMTO_ABORTIFHUNG)` instead of
+  `GetWindowText`/`InternalGetWindowText`, so existing Title/Regex favorites keep matching.
+- **Fix retracted:** re-applying on `EVENT_OBJECT_LOCATIONCHANGE` (it fires on every mouse
+  move).
+- **Risks added:** PID and window-handle reuse, processes that refuse `OpenProcess`, exact
+  letter case in process names, the self-healing `WindowHandle` vs. a handle-keyed
+  dictionary, chatty name-change events, and hook callbacks running on the UI thread.
+- **Plan reordered:** a single owner for the process list moves into phase 1, ahead of the
+  caches. The hotkey freezes join phase 2. A freeze test was added to the measurement plan.
