@@ -1,0 +1,62 @@
+# Builds Borderless Gaming on a Windows runner and uploads a ready-to-run zip as a workflow artifact.
+#
+# Download: GitHub -> Actions -> "Build" -> pick a run -> "Artifacts" at the bottom of the run page.
+#
+# Notes:
+# - The official build signs the Logic DLL in a post-build step with DigiCertUtil.exe and a certificate
+#   that only exists on the maintainer's machine. CI passes an empty PostBuildEvent to skip that, so the
+#   binaries are unsigned (Windows SmartScreen may warn the first time you run them).
+# - Languages.zip is copied next to the exe: on first start the app extracts it into its data folder.
+name: Build
+
+on:
+  push:
+    branches: [master, "claude/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Build (Release)
+        shell: pwsh
+        run: >
+          msbuild BorderlessGaming.sln -restore -m -nologo -verbosity:minimal
+          "-p:Configuration=Release" "-p:Platform=Any CPU" "-p:PostBuildEvent="
+
+      - name: Package
+        id: package
+        shell: pwsh
+        run: |
+          $version = ([xml](Get-Content version.xml)).borderlessgaming.version
+          $exe = "BorderlessGaming/bin/Release/BorderlessGaming.exe"
+          if (-not (Test-Path $exe)) { throw "Build output not found: $exe" }
+
+          # Fail if the exe's version doesn't match version.xml (catches a forgotten AssemblyInfo bump).
+          $fileVersion = (Get-Item $exe).VersionInfo.FileVersion
+          if (-not $fileVersion.StartsWith("$version.")) { throw "Exe version $fileVersion does not match version.xml $version" }
+
+          $name = "BorderlessGaming-$version-$($env:GITHUB_SHA.Substring(0, 7))"
+          $dist = "dist/$name"
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          Copy-Item "BorderlessGaming/bin/Release/*" $dist -Recurse -Exclude "*.xml"
+          Copy-Item "Languages/Languages.zip" $dist
+          Copy-Item "LICENSE" "$dist/License.txt"
+          Get-ChildItem $dist -Recurse | Select-Object FullName, Length | Format-Table -AutoSize
+
+          "name=$name" >> $env:GITHUB_OUTPUT
+          "dist=$dist" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: ${{ steps.package.outputs.dist }}
+          if-no-files-found: error
