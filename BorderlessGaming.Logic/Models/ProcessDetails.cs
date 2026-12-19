@@ -24,21 +24,26 @@ namespace BorderlessGaming.Logic.Models
         public Process Proc;
         public string WindowTitle = "<unknown>";
 
+        // Set once Proc.HasExited has returned true: a process can't come back, so later checks can skip the
+        // OpenProcess round trip that Process.HasExited makes on every call.
+        private bool _hasExited;
+
         public ProcessDetails(Process p, IntPtr hWnd)
+            : this(p, hWnd, null)
+        {
+        }
+
+        /// <param name="windowTitle">
+        ///     The window title, if the caller already read it (avoids sending WM_GETTEXT twice). Null to read it here.
+        /// </param>
+        public ProcessDetails(Process p, IntPtr hWnd, string windowTitle)
         {
             Proc = p;
 
             WindowHandle = hWnd;
-            WindowTitle = Native.GetWindowTitle(WindowHandle);
-          //  GetWindowTitle();
+            WindowTitle = windowTitle ?? Native.GetWindowTitle(WindowHandle);
 
             //this.WindowClass = WindowsAPI.Native.GetWindowClassName(this.WindowHandle); // note: this isn't used, currently
-        }
-
-        private async void GetWindowTitle()
-        {
-           await TaskUtilities.StartTaskAndWait(() => { WindowTitle = Native.GetWindowTitle(WindowHandle); },
-                Config.Instance.AppSettings.SlowWindowDetection ? 10 : 2);
         }
 
         // Automatically detects changes to the window handle
@@ -55,7 +60,7 @@ namespace BorderlessGaming.Logic.Models
 
                     if (!Native.IsWindow(_windowHandle))
                     {
-                        _windowHandle = Native.GetMainWindowForProcess(Proc).GetAwaiter().GetResult();
+                        _windowHandle = Native.GetMainWindowForProcess(Proc);
                     }
                 }
                 catch
@@ -78,9 +83,15 @@ namespace BorderlessGaming.Logic.Models
                         return false;
                     }
 
+                    if (_hasExited)
+                    {
+                        return true;
+                    }
+
                     if (Proc != null)
                     {
-                        return Proc.HasExited;
+                        _hasExited = Proc.HasExited;
+                        return _hasExited;
                     }
                 }
                 catch (Win32Exception)
@@ -119,16 +130,14 @@ namespace BorderlessGaming.Logic.Models
         private string BinaryNameForComparison => BinaryName.Trim().ToLower().Replace(" ", "").Replace("_", "");
 
         // Detect whether or not the window needs border changes
-        public async Task<bool> WindowHasTargetableStyles()
+        // Performance phase 1: was async and wrapped in TaskUtilities.StartTaskAndWait (2 tasks + a 15 ms polling
+        // loop). GetWindowLong reads the window's stored style and never blocks, so it runs inline.
+        public bool WindowHasTargetableStyles()
         {
-            var targetable = false;
-            await TaskUtilities.StartTaskAndWait(() =>
-             {
-                 var styleCurrentWindowStandard = Native.GetWindowLong(WindowHandle, WindowLongIndex.Style);
-                 var styleCurrentWindowExtended = Native.GetWindowLong(WindowHandle, WindowLongIndex.ExtendedStyle);
-                 targetable = styleCurrentWindowStandard.HasTargetStyles() || styleCurrentWindowExtended.HasExtendedStyles();
-             }, Config.Instance.AppSettings.SlowWindowDetection ? 10 : 2);
-            return targetable;
+            var handle = WindowHandle;
+            var styleCurrentWindowStandard = Native.GetWindowLong(handle, WindowLongIndex.Style);
+            var styleCurrentWindowExtended = Native.GetWindowLong(handle, WindowLongIndex.ExtendedStyle);
+            return styleCurrentWindowStandard.HasTargetStyles() || styleCurrentWindowExtended.HasExtendedStyles();
         }
 
         public override string ToString() // so that the ListView control knows how to display this object to the user

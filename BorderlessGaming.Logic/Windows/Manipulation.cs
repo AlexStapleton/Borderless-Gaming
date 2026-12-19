@@ -49,7 +49,7 @@ namespace BorderlessGaming.Logic.Windows
                 {
                     if (processDetails.MadeBorderless)
                     {
-                        if (processDetails.MadeBorderlessAttempts > 3 || ! await processDetails.WindowHasTargetableStyles())
+                        if (processDetails.MadeBorderlessAttempts > 3 || !processDetails.WindowHasTargetableStyles())
                         {
                             return;
                         }
@@ -224,7 +224,7 @@ namespace BorderlessGaming.Logic.Windows
             {
                 if (processDetails.MadeBorderless)
                 {
-                    if (processDetails.MadeBorderlessAttempts > 3 || ! await processDetails.WindowHasTargetableStyles())
+                    if (processDetails.MadeBorderlessAttempts > 3 || !processDetails.WindowHasTargetableStyles())
                     {
                         return;
                     }

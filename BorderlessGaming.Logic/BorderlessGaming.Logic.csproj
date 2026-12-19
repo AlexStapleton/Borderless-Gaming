@@ -65,9 +65,9 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="Core\LanguageManager.cs" />
+    <Compile Include="Core\ProcessNameCache.cs" />
     <Compile Include="Core\ProcessWatcher.cs" />
     <Compile Include="Extensions\CrossThreadExtensions.cs" />
-    <Compile Include="Extensions\ProcessExtensions.cs" />
     <Compile Include="Models\AppSettings.cs" />
     <Compile Include="Models\Config.cs" />
     <Compile Include="Models\Favorite.cs" />
@@ -94,7 +94,6 @@
     <Compile Include="Windows\Native.cs" />
     <Compile Include="Windows\Security.cs" />
     <Compile Include="Windows\Uac.cs" />
-    <Compile Include="Windows\Windows.cs" />
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="Properties\Resources.resx">

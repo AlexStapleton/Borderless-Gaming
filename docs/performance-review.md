@@ -331,6 +331,89 @@ Expected result after phase 1 (to be confirmed by measurement): per-tick work go
 "several full system snapshots + dozens of thread-pool tasks" to "one `EnumWindows` and a
 handful of cheap `user32` calls."
 
+## Phase 1 — implementation notes
+
+**Status: implemented, compiles, not yet run.** The code compiles against the .NET Framework 4.8
+reference assemblies, both projects, C# 7.3: 0 errors, and no new warnings compared with the
+unmodified code. It has **not been run**. Win32 behaviour can only be tested on Windows; see the
+[Phase 1 test checklist](#phase-1-test-checklist).
+
+### What changed
+
+| Change | Files | Finding |
+|--------|-------|---------|
+| Process names come from a cache (`ProcessNameCache`). The cache takes **one** snapshot per pass, and only when a new process appears. Windows of hidden processes are rejected with a dictionary lookup, without building a `Process`/`ProcessDetails` or sending `WM_GETTEXT` | `Core/ProcessNameCache.cs` (new), `Core/ProcessWatcher.cs` | #1 |
+| One `EnumWindows` pass instead of two. Same windows, same order, no duplicates | `Windows/Native.cs` (`GetCandidateWindows`) | #1 |
+| Titles are read with `SendMessageTimeout(SMTO_ABORTIFHUNG)`: same text as before, but it can't block forever | `Windows/Native.cs` (`TryGetWindowTitle`, `GetWindowTitle`) | #3 |
+| `StartTaskAndWait` removed. Title, style and main-window reads run inline | `ProcessWatcher.cs`, `ProcessDetails.cs`, `Native.cs`, `TaskUtilities.cs` | #3 |
+| A favorite that is already borderless is skipped before `RemoveBorder` (same check `MakeWindowBorderless` makes), so no more 10 s "Delay borderless" wait per tick for a finished window | `ProcessWatcher.cs` (`ApplyFavorites`, `IsAlreadyBorderless`) | #4 |
+| Hash sets instead of `FindIndex`/`List.Contains`/LINQ scans. Removal by reference. `HasExited` cached once true. Style checks use a precomputed bit mask instead of boxing `HasFlag` | `ProcessWatcher.cs`, `ProcessDetails.cs`, `Native.cs` | #5 |
+| `IsHidden`: lower-cases once, built-in list is a `HashSet` | `Config.cs`, `HiddenProcess.cs` | #8 |
+| One pass at a time (`SemaphoreSlim`). Only a pass modifies the list (under a short lock). The UI only reads it | `ProcessWatcher.cs` | Correctness 3 |
+| `GetMainWindowForProcess` is synchronous with local state (no shared static) | `Native.cs`, `ProcessDetails.cs` | Correctness 6; also removes the `.GetResult()` freeze in the `WindowHandle` getter (part of correctness 2) |
+| `Watch` is `async Task`, and a failed pass no longer kills the loop | `ProcessWatcher.cs` | #8 |
+| Dead code deleted | `Windows/Windows.cs`, `Extensions/ProcessExtensions.cs`, csproj | #8 |
+
+### Decisions that differ from the plan
+
+1. **Process names come from `Process.ProcessName` as before, not from
+   `QueryFullProcessImageName`.** The cache stores the same value the old code read, so a
+   letter-case difference can't break saved Process favorites. That removes the riskiest
+   detail of finding #1. The cost: one snapshot per pass *when a new process appears*,
+   instead of zero. That's still a large reduction from one snapshot per hidden window per
+   tick.
+2. **No separate set of rejected windows.** The name cache already makes rejecting a hidden
+   window cheap. A separate set would have needed its own invalidation rules (hidden-list
+   changes, handle reuse) for little gain.
+3. **PID reuse is handled by holding a `SYNCHRONIZE` handle** to each cached process.
+   Windows can't reuse a PID while a handle is open. The handle is opened *before* the
+   snapshot is read and closed as soon as the process exits or stops showing windows. If a
+   process refuses even that handle, its name is used for the current pass only.
+4. **A window that doesn't answer the title request is kept, not dropped.** Before, the read
+   blocked a thread forever, and the window was then dropped and re-added. Re-adding blocked
+   the watcher itself, because the constructor's read had no timeout.
+5. **A window that no longer exists is always dropped.** Before, it stayed if its old title
+   was empty.
+6. **`Refresh()` now reports removals for the entries it clears.** With passes serialized, a
+   pass that was already running could add items to the UI list after the UI cleared it, and
+   they would then show up twice. Removing an item the list doesn't contain is a no-op.
+7. **`Process` objects of pruned windows are not disposed.** The UI or a running
+   `RemoveBorder` may still hold them. Hidden windows no longer create `Process` objects at
+   all, and the cache's snapshot objects are disposed, which covers the volume that mattered.
+8. **The per-tick counters (optional in phase 0) weren't added.** `ProcessNameCache.SnapshotsTaken`
+   exists so this can be logged later.
+
+### Not changed in phase 1 (still planned)
+
+- **Title change re-applies the borderless routine** (#2). This changes behaviour, so it's in
+  phase 2.
+- **The Win+F6 hotkey can still freeze the app** (correctness 1 and 2): it still blocks the UI
+  thread on `Refresh()` and on `RemoveBorder` for Unreal/GameMaker windows. Phase 1 doesn't
+  make this worse. Before, the same path called `Invoke` while the UI thread waited, which is
+  the same deadlock. The fix is planned for phase 2.
+- **"Delay borderless" still blocks instead of delaying** on the *first* application (#4).
+  Phase 1 only removes the per-tick repeat.
+- **Pause automatic processing still can't be undone.**
+- The foreground/mute hook (#7). It does get the title timeout for free.
+
+### Phase 1 test checklist
+
+Run on Windows, with Borderless Gaming built from this branch:
+
+1. **List contents:** the process list shows the same windows as the old version: no hidden
+   programs (Explorer, Chrome, Steam), no duplicates, new windows appear within a tick, and
+   closed ones disappear.
+2. **Favorites:** a *Process*, a *Title* and a *Regex* favorite each still apply
+   automatically when the game starts. If you have one, include a favorite with "Delay
+   borderless" and one for an Unreal or GameMaker game.
+3. **Hide this process / Reset hidden processes / Full application refresh:** the list
+   updates correctly, with no duplicates.
+4. **Hung window:** with the test app from the measurement plan, the Borderless Gaming
+   thread count stays flat and the list keeps updating.
+5. **CPU:** compare idle CPU % (minimized to tray, game and browser running) with the
+   previous version over 5 minutes.
+6. **Slow window detection on:** repeat 1 and 2.
+
 ## Measurement plan
 
 Run these on Windows with a typical setup: the game running as a favorite, a browser and

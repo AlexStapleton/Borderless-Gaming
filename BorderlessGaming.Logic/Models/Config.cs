@@ -95,7 +95,11 @@ namespace BorderlessGaming.Logic.Models
 
         public bool IsHidden(string processName)
         {
-            return HiddenProcess.AlwaysHiddenProcesses.Any(process => process.Equals(processName.ToLower())) || HiddenProcesses.Any(process => process.Name.Equals(processName.ToLower()));
+            // Same comparison as before (lower-cased name, exact match), but lower-cases once instead of once per
+            // list entry, and checks the built-in list with a hash set instead of a linear scan.
+            var lowerName = processName.ToLower();
+            return HiddenProcess.AlwaysHiddenProcessesSet.Contains(lowerName) ||
+                   HiddenProcesses.Any(process => process.Name.Equals(lowerName));
         }
       
     }
