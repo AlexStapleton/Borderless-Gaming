@@ -1,4 +1,4 @@
-# Borderless Gaming — CPU / performance review
+﻿# Borderless Gaming — CPU / performance review
 
 _Date: 2026-12-19 · Scope: everything in `BorderlessGaming/` and `BorderlessGaming.Logic/` at commit `d6a541a` (v9.6.0) · Revision 2: see the [change log](#change-log) for what the second pass corrected_
 
@@ -540,6 +540,98 @@ see the [Phase 3 test checklist](#phase-3-test-checklist).
 5. **Handle count:** with a mute favorite running, switch between a dozen apps and close some
    of them. Borderless Gaming's handle count should settle, not keep growing.
 6. **Regression check:** repeat the Phase 1 and Phase 2 checklists.
+
+## Phase 4 — implementation notes
+
+**Status: implemented, compiles, not yet run.** Both projects compile against the .NET
+Framework 4.8 reference assemblies with 0 errors and no new warnings. Not run on Windows yet.
+This is the riskiest phase, so the
+[Phase 4 test checklist](#phase-4-test-checklist) matters most.
+
+### What changed
+
+The watcher no longer runs a full pass every 3 seconds (10 with slow window detection). It
+now sleeps until something happens:
+
+| Trigger | When the pass runs | Why |
+|---------|--------------------|-----|
+| A top-level window is shown or uncloaked (system-wide hook) | After a 250 ms debounce, at most once a second | A new game window. The debounce turns a burst of windows at launch into one pass |
+| A tracked window is destroyed (hook per tracked process) | Same | A window closed; its favorite's taskbar/cursor changes are undone |
+| A tracked process exits (thread-pool wait on a `SYNCHRONIZE` handle) | Same | Backup for the destroy event; no CPU while waiting |
+| A favorite is added or edited (`Config.FavoritesChanged`), or "Pause automatic processing" is unchecked | Same | There's no tick to pick these up any more |
+| A tracked window is renamed (hook per tracked process) | No sooner than 3 s (10 s) after the previous pass | Games that show FPS in the title rename it constantly; this costs no more than before |
+| After any event pass | One follow-up pass 3 s (10 s) later | For windows that set their size or style after they're shown |
+| Nothing happens | A fallback sweep every 30 s | In case an event was missed |
+
+Separately, **windows that match a favorite are re-checked every 3 s (10 s)**. That's only the
+favorite check (`ApplyFavorites`: a match test and two `GetWindowLong` calls per window), not a
+pass. A game that puts its border back is still fixed as quickly as before.
+
+| Change | Files |
+|--------|-------|
+| New: window event hooks with the filtering below | `Core/WindowEventSource.cs` |
+| New: process exit notification | `Core/ProcessExitNotifier.cs` |
+| New scheduling loop: `Watch`, `NextPassDue`; `ApplyFavorites` returns when to check again; `UpdateProcesses` publishes what's tracked | `Core/ProcessWatcher.cs` |
+| `Config.FavoritesChanged` event, raised by `AddFavorite` | `Models/Config.cs` |
+| `UnhookWinEvent` and an `OpenProcess` overload that returns a waitable handle | `Windows/Native.cs` |
+
+### Decisions and behaviour changes
+
+1. **Event filtering, cheapest first.** System-wide events are noisy. The callback drops
+   anything that isn't a whole window (`OBJID_WINDOW`, `CHILDID_SELF`). Destroy and rename
+   events then need a hash-set hit on a tracked window handle. Show events then need a
+   top-level window (`GetAncestor`) whose class isn't tooltips, menus, menu shadows, combo-box
+   lists or XAML popups. Borderless Gaming's own windows are skipped by the system
+   (`WINEVENT_SKIPOWNPROCESS`). The callback only sets a flag; all real work stays on the
+   watcher thread.
+2. **Destroy and rename hooks are per tracked process, not system-wide.** System-wide, every
+   renamed or destroyed control in every program (clocks, progress bars, browsers, Task
+   Manager) would be delivered to Borderless Gaming only to be thrown away, which could cost
+   more than the polling it replaces. Show events have to be system-wide, because a new window
+   can come from any process. The per-process hooks are registered on the UI thread (hooks are
+   delivered to the registering thread), posted there after a pass when the set of tracked
+   processes changes.
+3. **Not hooked: `EVENT_OBJECT_LOCATIONCHANGE`** (it fires on every mouse move). That's why the
+   favorite re-check keeps the old 3-second interval rather than reacting to style changes.
+4. **No regression in the worst case:**
+   - Event passes are limited to one per second.
+   - Rename-driven passes are limited to the old interval.
+   - If the hooks can't be registered, the watcher polls exactly as before.
+   - A pass itself is cheap since phase 1: one `EnumWindows` and a few calls per new window.
+5. **Delay borderless now fires at 10 s.** The watcher wakes up exactly when the delay ends,
+   instead of on the next tick (10–13 s since phase 2).
+6. **Windows found only by the sweep.** A window that appears without a show event (unusual),
+   or that's filtered as noise, is found by the follow-up pass or the 30-second sweep, instead
+   of within 3 s. Tooltips and menus are the expected cases, and they're never games.
+7. **Paused with the window hidden.** The pass returns early, as before. While it does, the
+   watcher keeps checking at the old interval, so the list fills in as soon as the window is
+   shown.
+8. **Constants** (in `ProcessWatcher`): sweep 30 s, debounce 250 ms, minimum gap between event
+   passes 1 s. They're easy to tune once measured.
+
+### Phase 4 test checklist
+
+1. **Launch a favorite game:** it should go borderless almost immediately (well under 3 s),
+   unless it uses "Delay borderless", which should now be about 10 s.
+2. **Close the game:** with "Hide Windows taskbar", the taskbar should come back within about
+   a second.
+3. **Idle CPU:** with Borderless Gaming in the tray and no game running, CPU should be about 0
+   in Process Explorer, with no periodic spikes every 3 s. Leave it for 5 minutes and check
+   that the thread and handle counts stay flat.
+4. **While gaming:** CPU should stay at about 0, with a tiny favorite re-check every 3 s.
+5. **Window list:** open and close a few normal programs with the main window visible. They
+   should appear and disappear in the list within about a second. Renaming (for example,
+   switching browser tabs) should update the list entry within about 3 s.
+6. **Add a favorite** for a running game: it applies right away. Toggle an option on a favorite
+   (for example "Hide mouse cursor") and check that nothing breaks.
+7. **Pause automatic processing**, start a favorite game (not made borderless), then uncheck
+   it: the game is made borderless right away.
+8. **A game that resets its border** (for example after changing resolution in its options):
+   the border is removed again within about 3 s, as before.
+9. **Old or unusual games** (the reason the sweep exists): check that they're still picked up,
+   even if it takes up to 30 s. If one takes that long, tell me which game. It probably shows
+   its window in a way that doesn't fire a show event, and the filter can be adjusted.
+10. **Regression check:** repeat the Phase 1–3 checklists.
 
 ## Measurement plan
 

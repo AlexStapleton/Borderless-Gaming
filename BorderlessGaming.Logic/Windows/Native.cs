@@ -485,6 +485,12 @@ namespace BorderlessGaming.Logic.Windows
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern SafeProcessHandle OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
 
+        /// <summary>
+        ///     OpenProcess, returning the handle as a SafeWaitHandle so it can be waited on (ProcessExitNotifier).
+        /// </summary>
+        [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "OpenProcess")]
+        public static extern SafeWaitHandle OpenProcessWaitHandle(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern uint WaitForSingleObject(SafeProcessHandle hHandle, uint dwMilliseconds);
 
@@ -668,5 +674,9 @@ namespace BorderlessGaming.Logic.Windows
 
         [DllImport("user32.dll")]
        public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
     }
 }

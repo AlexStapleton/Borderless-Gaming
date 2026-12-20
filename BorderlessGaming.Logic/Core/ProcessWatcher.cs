@@ -36,6 +36,21 @@ namespace BorderlessGaming.Logic.Core
     ///     - <see cref="_sync" /> is held only briefly and never while calling back into the UI, so a UI thread
     ///       waiting on it can't deadlock with a pass that is waiting on the UI thread.
     ///     - The UI thread never waits on <see cref="_passGate" /> directly.
+    ///
+    ///     Scheduling (performance phase 4, finding #6): the watcher used to run a full pass every 3 seconds (10 with
+    ///     slow window detection) whether or not anything had changed. Now a pass runs when something happens:
+    ///     - a window is shown, or a tracked window is destroyed (WindowEventSource), a tracked process exits
+    ///       (ProcessExitNotifier), a favorite is added or edited, or automatic processing is resumed: after a
+    ///       250 ms debounce, and at most once a second, so a game opening many windows at launch costs one pass;
+    ///     - a tracked window is renamed: no sooner than the old interval after the previous pass, so a game that
+    ///       shows its FPS in the title costs no more than before;
+    ///     - one follow-up pass the old interval after an event pass, for windows that finish setting themselves up
+    ///       (size, style) after they're shown;
+    ///     - a fallback sweep every 30 seconds, in case an event was missed.
+    ///     Windows that match a favorite are still re-checked at the old interval (ApplyFavorites only: a couple of
+    ///     GetWindowLong calls per window, no window enumeration), so a game that puts its border back is still
+    ///     fixed within 3 seconds, and "Delay borderless" fires on time.
+    ///     If the hooks can't be registered, the watcher polls at the old interval, exactly as before.
     /// </summary>
     public class ProcessWatcher
     {
@@ -49,6 +64,21 @@ namespace BorderlessGaming.Logic.Core
         /// </summary>
         private static readonly TimeSpan DelayBorderlessPeriod = TimeSpan.FromSeconds(10);
 
+        // Phase 4 scheduling (see the class comment).
+        private const int FallbackSweepMs = 30000;
+        private const int DebounceMs = 250;
+        private const int MinEventPassGapMs = 1000;
+        private static readonly Stopwatch Clock = Stopwatch.StartNew();
+        private readonly SemaphoreSlim _wake = new SemaphoreSlim(0, 1);
+        private WindowEventSource _events;
+        private ProcessExitNotifier _exits;
+        private HashSet<int> _hookedPids; // last set sent to SyncProcesses; only used inside a pass
+
+        // Set from the UI thread (hooks) and thread-pool threads (process exit), read and cleared by the watcher.
+        // _urgentSinceMs holds the Clock time of the first pending urgent event plus one, so that 0 means "none".
+        private long _urgentSinceMs;
+        private int _lazyPending;
+
         private Action<ProcessDetails, ProcessChange> _callback;
         private volatile bool _autoHandleFavorites;
         private CancellationTokenSource _watcherToken;
@@ -61,11 +91,64 @@ namespace BorderlessGaming.Logic.Core
 
         /// <summary>
         ///     False while "Pause automatic processing" is checked. Read by the watcher thread, set by the UI.
+        ///     Resuming runs a pass right away (phase 4: there's no 3-second tick to pick it up any more).
         /// </summary>
         public bool AutoHandleFavorites
         {
             get => _autoHandleFavorites;
-            set => _autoHandleFavorites = value;
+            set
+            {
+                _autoHandleFavorites = value;
+                if (value)
+                {
+                    RequestUrgentPass();
+                }
+            }
+        }
+
+        private static long NowMs => Clock.ElapsedMilliseconds;
+
+        /// <summary>
+        ///     The old polling interval. Still used for renamed windows, follow-up passes, favorite re-checks, and as
+        ///     the whole schedule if the hooks aren't available.
+        /// </summary>
+        private static int TickMs => Config.Instance.AppSettings.SlowWindowDetection ? 10000 : 3000;
+
+        /// <summary>
+        ///     Something appeared or went away: run a pass soon (debounced). Safe to call from any thread.
+        /// </summary>
+        private void RequestUrgentPass()
+        {
+            if (Interlocked.CompareExchange(ref _urgentSinceMs, NowMs + 1, 0) == 0)
+            {
+                Wake();
+            }
+        }
+
+        /// <summary>
+        ///     A tracked window was renamed: run a pass, but no sooner than the old interval. Safe from any thread.
+        /// </summary>
+        private void RequestLazyPass()
+        {
+            if (Interlocked.Exchange(ref _lazyPending, 1) == 0)
+            {
+                Wake();
+            }
+        }
+
+        private void Wake()
+        {
+            try
+            {
+                if (_wake.CurrentCount == 0)
+                {
+                    _wake.Release();
+                }
+            }
+            catch (SemaphoreFullException)
+            {
+                // Already signalled.
+            }
         }
 
         public ProcessDetails FromHandle(IntPtr hCurrentActiveWindow)
@@ -111,9 +194,25 @@ namespace BorderlessGaming.Logic.Core
             });
         }
 
+        /// <summary>
+        ///     Starts watching. Must be called on the UI thread: the window event hooks are delivered to the thread
+        ///     that registers them, and that thread has to run a message loop.
+        /// </summary>
         public void Start(Action<ProcessDetails, ProcessChange> callback)
         {
             _callback = callback;
+            _exits = new ProcessExitNotifier(RequestUrgentPass);
+            _events = new WindowEventSource(RequestUrgentPass, RequestLazyPass);
+            try
+            {
+                _events.Start();
+            }
+            catch
+            {
+                // Hooks unavailable: IsActive stays false and the watcher polls at the old interval.
+            }
+
+            Config.FavoritesChanged += RequestUrgentPass;
             _watcherToken = new CancellationTokenSource();
             var token = _watcherToken.Token;
             Task.Run(() => Watch(token));
@@ -121,53 +220,129 @@ namespace BorderlessGaming.Logic.Core
 
         /// <summary>
         ///     The background loop. Was "async void" started with LongRunning, so any exception ended the loop or
-        ///     crashed the app; it's now an "async Task" that survives a failed pass and retries on the next tick.
+        ///     crashed the app; it's now an "async Task" that survives a failed pass (phase 2). Phase 4: it sleeps
+        ///     until a pass or a favorite check is due instead of ticking every 3 seconds (see the class comment).
         /// </summary>
         private async Task Watch(CancellationToken token)
         {
+            var lastPassMs = -(long) FallbackSweepMs; // the first pass runs immediately
+            var followUpPassMs = long.MaxValue;
+            var nextFavoriteCheckMs = long.MaxValue;
+
             while (!token.IsCancellationRequested)
             {
-                List<ProcessDetails> tracked = null;
-                await _passGate.WaitAsync(token).ConfigureAwait(false);
-                try
+                var now = NowMs;
+                var passDue = NextPassDue(lastPassMs, followUpPassMs);
+                var due = Math.Min(passDue, nextFavoriteCheckMs);
+                if (due > now)
                 {
-                    UpdateProcesses();
+                    // Sleep until then, or until an event may have moved the due time earlier.
+                    try
+                    {
+                        await _wake.WaitAsync(TimeSpan.FromMilliseconds(Math.Min(due - now, int.MaxValue)), token)
+                            .ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+
+                    continue;
+                }
+
+                List<ProcessDetails> tracked = null;
+                if (passDue <= now)
+                {
+                    var urgent = Interlocked.Exchange(ref _urgentSinceMs, 0) != 0;
+                    Interlocked.Exchange(ref _lazyPending, 0);
+                    lastPassMs = now;
+                    followUpPassMs = long.MaxValue;
+
+                    var ran = false;
+                    try
+                    {
+                        await _passGate.WaitAsync(token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+
+                    try
+                    {
+                        ran = UpdateProcesses();
+                        lock (_sync)
+                        {
+                            tracked = _processes.ToList();
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        // ignored: try again on the next pass
+                    }
+                    finally
+                    {
+                        _passGate.Release();
+                    }
+
+                    if (!ran || urgent)
+                    {
+                        // Skipped (paused with the window hidden): look again at the old interval, as before.
+                        // After an event: one follow-up pass for windows that finish setting up after being shown.
+                        followUpPassMs = now + TickMs;
+                    }
+                }
+                else
+                {
                     lock (_sync)
                     {
                         tracked = _processes.ToList();
                     }
                 }
-                catch (Exception)
-                {
-                    // ignored: try again on the next tick
-                }
-                finally
-                {
-                    _passGate.Release();
-                }
 
+                nextFavoriteCheckMs = long.MaxValue;
                 if (AutoHandleFavorites && tracked != null)
                 {
                     // Runs outside the pass gate: applying a favorite can wait several seconds (Delay borderless,
                     // Unreal/GameMaker windows), and a manual refresh shouldn't wait for that.
-                    await ApplyFavorites(tracked).ConfigureAwait(false);
-                }
-
-                try
-                {
-                    await Task.Delay(
-                        TimeSpan.FromSeconds(Config.Instance.AppSettings.SlowWindowDetection ? 10 : 3), token)
-                        .ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
+                    nextFavoriteCheckMs = await ApplyFavorites(tracked).ConfigureAwait(false);
                 }
             }
         }
 
-        private async Task ApplyFavorites(List<ProcessDetails> tracked)
+        /// <summary>
+        ///     When the next full pass is due (Clock milliseconds).
+        /// </summary>
+        private long NextPassDue(long lastPassMs, long followUpPassMs)
         {
+            if (_events == null || !_events.IsActive)
+            {
+                return lastPassMs + TickMs; // no hooks: poll as before
+            }
+
+            var due = Math.Min(lastPassMs + FallbackSweepMs, followUpPassMs);
+
+            var urgentSince = Interlocked.Read(ref _urgentSinceMs);
+            if (urgentSince != 0)
+            {
+                due = Math.Min(due, Math.Max(urgentSince - 1 + DebounceMs, lastPassMs + MinEventPassGapMs));
+            }
+
+            if (Volatile.Read(ref _lazyPending) != 0)
+            {
+                due = Math.Min(due, lastPassMs + TickMs);
+            }
+
+            return due;
+        }
+
+        /// <summary>
+        ///     Applies favorites to the tracked windows. Returns when the favorites should be checked again (Clock
+        ///     milliseconds), or long.MaxValue if no tracked window matches a favorite.
+        /// </summary>
+        private async Task<long> ApplyFavorites(List<ProcessDetails> tracked)
+        {
+            var next = long.MaxValue;
             foreach (var pd in tracked)
             {
                 try
@@ -181,6 +356,10 @@ namespace BorderlessGaming.Logic.Core
 
                         favProcess.IsRunning = true;
                         favProcess.RunningId = pd.Proc.Id;
+
+                        // Phase 4: keep re-checking windows that match a favorite at the old interval, so a window
+                        // that gets its border back is fixed as quickly as before.
+                        next = Math.Min(next, NowMs + TickMs);
 
                         // Performance phase 1: skip windows that are already done. This is the same check
                         // MakeWindowBorderless makes before doing anything, so the outcome is unchanged. Making it
@@ -196,9 +375,11 @@ namespace BorderlessGaming.Logic.Core
                         // window simply isn't handled until 10 seconds after it was first seen; until then it's
                         // retried on each tick. (Applies 10-13 s after the window appears, 10-20 s with slow
                         // window detection, instead of exactly 10 s.)
-                        if (favProcess.DelayBorderless &&
-                            DateTime.UtcNow - pd.DiscoveredAtUtc < DelayBorderlessPeriod)
+                        var waited = DateTime.UtcNow - pd.DiscoveredAtUtc;
+                        if (favProcess.DelayBorderless && waited < DelayBorderlessPeriod)
                         {
+                            // Phase 4: come back exactly when the delay is over.
+                            next = Math.Min(next, NowMs + (long) (DelayBorderlessPeriod - waited).TotalMilliseconds + 1);
                             continue;
                         }
 
@@ -214,6 +395,8 @@ namespace BorderlessGaming.Logic.Core
                     // ignored
                 }
             }
+
+            return next;
         }
 
         /// <summary>
@@ -360,8 +543,9 @@ namespace BorderlessGaming.Logic.Core
         ///     One pass: drop windows that went away, then add new ones. Must be called with <see cref="_passGate" />
         ///     held. Within a pass, reads of <see cref="_processes" /> need no lock (nobody else writes it); writes take
         ///     <see cref="_sync" /> so FromHandle on the UI thread always sees a consistent list.
+        ///     Returns false if the pass was skipped (paused while the window is hidden or minimized).
         /// </summary>
-        private void UpdateProcesses()
+        private bool UpdateProcesses()
         {
             if (!AutoHandleFavorites)
             {
@@ -369,7 +553,7 @@ namespace BorderlessGaming.Logic.Core
                 {
                     if (_form.WindowState == FormWindowState.Minimized || !_form.Visible)
                     {
-                        return;
+                        return false;
                     }
                 }
             }
@@ -500,6 +684,58 @@ namespace BorderlessGaming.Logic.Core
                     // to escape the pass.)
                     _callback?.Invoke(null, ProcessChange.Added);
                 }
+            }
+
+            // 3. Phase 4: tell the event sources what is tracked now. Destroy and rename events are only acted on for
+            //    these windows, and these processes are watched for exit. Both handles of each entry are included,
+            //    because WindowHandle can move to another window of the same process.
+            foreach (var p in _processes)
+            {
+                trackedHandles.Add(p.DiscoveredWindowHandle);
+            }
+
+            _events?.SetTrackedWindows(trackedHandles);
+            _exits?.Sync(trackedPids);
+            SyncProcessHooks(trackedPids);
+            return true;
+        }
+
+        /// <summary>
+        ///     Per-process hooks have to be registered on the UI thread (hooks are delivered to the thread that
+        ///     registered them), so this posts the work there without waiting for it.
+        /// </summary>
+        private void SyncProcessHooks(HashSet<int> pids)
+        {
+            var events = _events;
+            if (events == null || !events.IsActive || _form == null || !_form.IsHandleCreated)
+            {
+                return;
+            }
+
+            if (_hookedPids != null && _hookedPids.SetEquals(pids))
+            {
+                return; // nothing changed since the last sync
+            }
+
+            var copy = new HashSet<int>(pids);
+            _hookedPids = copy;
+            try
+            {
+                _form.BeginInvoke((Action) (() =>
+                {
+                    try
+                    {
+                        events.SyncProcesses(copy);
+                    }
+                    catch
+                    {
+                        // ignored: the exit wait and the sweep still cover these processes
+                    }
+                }));
+            }
+            catch (InvalidOperationException)
+            {
+                // The form is closing.
             }
         }
     }

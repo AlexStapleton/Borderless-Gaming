@@ -66,6 +66,8 @@
   <ItemGroup>
     <Compile Include="Core\LanguageManager.cs" />
     <Compile Include="Core\ProcessNameCache.cs" />
+    <Compile Include="Core\ProcessExitNotifier.cs" />
+    <Compile Include="Core\WindowEventSource.cs" />
     <Compile Include="Core\ProcessWatcher.cs" />
     <Compile Include="Extensions\CrossThreadExtensions.cs" />
     <Compile Include="Models\AppSettings.cs" />

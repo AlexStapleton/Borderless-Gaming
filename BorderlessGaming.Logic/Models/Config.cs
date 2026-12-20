@@ -50,6 +50,13 @@ namespace BorderlessGaming.Logic.Models
             return !Favorites.Any(fav => fav.SearchText.Equals(item));
         }
 
+        /// <summary>
+        ///     Raised after a favorite is added. Every favorite edit in the UI also goes through AddFavorite (it removes
+        ///     and re-adds the favorite), so this covers edits too. Performance phase 4: the watcher no longer polls
+        ///     every 3 seconds, so it listens to this to apply a new or changed favorite right away.
+        /// </summary>
+        public static event Action FavoritesChanged;
+
         public void AddFavorite(Favorite favorite, Action callback)
         {
             if (!Favorites.Any(fav => fav.SearchText.Equals(favorite.SearchText)))
@@ -57,6 +64,7 @@ namespace BorderlessGaming.Logic.Models
                 Favorites.Add(favorite);
                 callback();
                 Save();
+                FavoritesChanged?.Invoke();
             }
         }
         
