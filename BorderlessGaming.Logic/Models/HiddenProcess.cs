@@ -1,4 +1,5 @@
-﻿using System.Collections.Generic;
+﻿using System;
+using System.Collections.Generic;
 using ProtoBuf;
 
 namespace BorderlessGaming.Logic.Models
@@ -44,6 +45,13 @@ namespace BorderlessGaming.Logic.Models
 
             // Let them hide the rest manually
         };
+
+        /// <summary>
+        ///     The same names as <see cref="AlwaysHiddenProcesses" />, for fast lookups. Ordinal comparison, like the
+        ///     string.Equals check it replaces.
+        /// </summary>
+        internal static readonly HashSet<string> AlwaysHiddenProcessesSet =
+            new HashSet<string>(AlwaysHiddenProcesses, StringComparer.Ordinal);
 
         [ProtoMember(1)]
         public string Name { get; set; }

@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 using System.Threading.Tasks;
 using BorderlessGaming.Logic.Models;
 using BorderlessGaming.Logic.System.Utilities;
@@ -52,18 +53,23 @@ namespace BorderlessGaming.Logic.Windows
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
         public static readonly IntPtr HWND_NOTTOPMOST = new IntPtr(-2);
 
-        private static readonly object GetMainWindowForProcess_Locker = new object();
+        // Every entry in TargetStyles / ExtendedStyles is a single bit, so "any of these flags is set" is the same
+        // as "flags & mask != 0". Precomputing the masks avoids the boxing Enum.HasFlag calls on every check.
+        // (Static initializers run in textual order, so the lists above are populated before these run.)
+        private static readonly WindowStyleFlags TargetStylesMask =
+            TargetStyles.Aggregate((WindowStyleFlags) 0, (mask, style) => mask | style);
 
-        private static IntPtr GetMainWindowForProcess_Value = IntPtr.Zero;
+        private static readonly WindowStyleFlags ExtendedStylesMask =
+            ExtendedStyles.Aggregate((WindowStyleFlags) 0, (mask, style) => mask | style);
 
         public static bool HasTargetStyles(this WindowStyleFlags flags)
         {
-            return TargetStyles.Any(style => flags.HasFlag(style));
+            return (flags & TargetStylesMask) != 0;
         }
 
         public static bool HasExtendedStyles(this WindowStyleFlags flags)
         {
-            return ExtendedStyles.Any(style => flags.HasFlag(style));
+            return (flags & ExtendedStylesMask) != 0;
         }
 
         /// <summary>
@@ -212,22 +218,73 @@ namespace BorderlessGaming.Logic.Windows
         public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, [Out] StringBuilder lParam);
 
         /// <summary>
-        ///     Use this instead of GetWindowText.
+        ///     Return immediately (without waiting for the timeout) if the receiving thread appears to be hung.
         /// </summary>
-        public static string GetWindowTitle(IntPtr hWnd)
+        private const uint SMTO_ABORTIFHUNG = 0x0002;
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true, EntryPoint = "SendMessageTimeout")]
+        private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam,
+            uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true, EntryPoint = "SendMessageTimeout")]
+        private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam,
+            [Out] StringBuilder lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+
+        /// <summary>
+        ///     How long to wait for a window to answer WM_GETTEXT. A window that Windows already considers hung
+        ///     returns immediately (SMTO_ABORTIFHUNG); this only bounds windows that are slow but still responding.
+        ///     The values match the old StartTaskAndWait timeouts (2s, or 10s with slow window detection).
+        /// </summary>
+        private static uint WindowTitleTimeoutMs =>
+            Config.Instance?.AppSettings?.SlowWindowDetection == true ? 10000u : 2000u;
+
+        /// <summary>
+        ///     Reads a window's title the same way as before (WM_GETTEXTLENGTH + WM_GETTEXT, so the text is identical
+        ///     and saved Title/Regex favorites keep matching), but with a timeout instead of blocking forever on a
+        ///     hung window.
+        /// </summary>
+        /// <returns>false if the window didn't answer (hung, timed out, or invalid handle); title is then null.</returns>
+        public static bool TryGetWindowTitle(IntPtr hWnd, out string title)
         {
-            // Allocate correct string length first
+            title = null;
             try
             {
-                var length = (int)SendMessage(hWnd, WM_GETTEXTLENGTH, IntPtr.Zero, IntPtr.Zero);
+                var timeout = WindowTitleTimeoutMs;
+                if (SendMessageTimeout(hWnd, WM_GETTEXTLENGTH, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, timeout,
+                        out var lengthResult) == IntPtr.Zero)
+                {
+                    return false;
+                }
+
+                var length = (int) lengthResult.ToInt64();
+                if (length < 0)
+                {
+                    length = 0;
+                }
+
                 var sbWindowTitle = new StringBuilder(length + 1);
-                SendMessage(hWnd, WM_GETTEXT, (IntPtr)sbWindowTitle.Capacity, sbWindowTitle);
-                return sbWindowTitle.ToString();
+                if (SendMessageTimeout(hWnd, WM_GETTEXT, (IntPtr) sbWindowTitle.Capacity, sbWindowTitle,
+                        SMTO_ABORTIFHUNG, timeout, out _) == IntPtr.Zero)
+                {
+                    return false;
+                }
+
+                title = sbWindowTitle.ToString();
+                return true;
             }
             catch (Exception)
             {
-                return "<error>";
+                title = "<error>";
+                return true;
             }
+        }
+
+        /// <summary>
+        ///     Use this instead of GetWindowText. Returns an empty string if the window doesn't answer in time.
+        /// </summary>
+        public static string GetWindowTitle(IntPtr hWnd)
+        {
+            return TryGetWindowTitle(hWnd, out var title) ? title : string.Empty;
         }
 
         [DllImport("user32.dll", SetLastError = true)]
@@ -311,81 +368,65 @@ namespace BorderlessGaming.Logic.Windows
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool EnumThreadWindows(int dwThreadId, EnumWindows_CallBackProc lpfn, uint lParam);
 
-        // Do some preferential treatment to windows
-        private static bool GetMainWindowForProcess_EnumWindows(IntPtr hWndEnumerated, uint lParam)
+        /// <summary>
+        ///     "Strict" candidate: has a caption and a border or thick frame (i.e. a normal decorated window).
+        ///     The "loose" filter is simply: any style bits set. Every strict window is also a loose window.
+        ///     Both filters also require the window to be visible.
+        /// </summary>
+        private static bool IsStrictCandidate(WindowStyleFlags style)
         {
-            if (GetMainWindowForProcess_Value == IntPtr.Zero)
-            {
-                var styleCurrentWindow_standard = GetWindowLong(hWndEnumerated, WindowLongIndex.Style);
-
-                if (lParam == 0) // strict: windows that are visible and have a border
-                {
-                    if (IsWindowVisible(hWndEnumerated))
-                    {
-                        if
-                        (
-                            (styleCurrentWindow_standard & WindowStyleFlags.Caption) > 0
-                            && (
-                                (styleCurrentWindow_standard & WindowStyleFlags.Border) > 0
-                                || (styleCurrentWindow_standard & WindowStyleFlags.ThickFrame) > 0
-                            )
-                        )
-                        {
-                            GetMainWindowForProcess_Value = hWndEnumerated;
-                            return false;
-                        }
-                    }
-                }
-                else if (lParam == 1) // loose: windows that are visible
-                {
-                    if (IsWindowVisible(hWndEnumerated))
-                    {
-                        if ((uint) styleCurrentWindow_standard != 0)
-                        {
-                            GetMainWindowForProcess_Value = hWndEnumerated;
-                            return false;
-                        }
-                    }
-                }
-            }
-
-            return true;
+            return (style & WindowStyleFlags.Caption) > 0
+                   && ((style & WindowStyleFlags.Border) > 0 || (style & WindowStyleFlags.ThickFrame) > 0);
         }
 
         /// <summary>
-        ///     steveadoo32: I'd like to get rid of this method eventually. there was a big change
-        ///     while i was working on the new stuff so I'm keeping this for now.
+        ///     Finds the main window of a process: the first strict candidate among its threads' windows, otherwise
+        ///     the first loose one. Only searched with slow window detection; otherwise (or if nothing is found) this
+        ///     returns Process.MainWindowHandle, as before.
+        ///     Performance phase 1: this used to be async (wrapped in TaskUtilities.StartTaskAndWait) and kept its
+        ///     result in a static field shared by all threads. EnumThreadWindows with GetWindowLong/IsWindowVisible
+        ///     never blocks, so it now runs inline with local state. Being synchronous also removes the
+        ///     .GetAwaiter().GetResult() deadlock risk in ProcessDetails.WindowHandle when called on the UI thread.
         /// </summary>
-        /// <param name="process"></param>
-        /// <returns></returns>
-        public static async Task<IntPtr> GetMainWindowForProcess(Process process)
+        public static IntPtr GetMainWindowForProcess(Process process)
         {
             if (Config.Instance.AppSettings.SlowWindowDetection)
             {
                 try
                 {
-                    var hMainWindow = IntPtr.Zero;
-
-                    GetMainWindowForProcess_Value = IntPtr.Zero;
-                    await TaskUtilities.StartTaskAndWait(() =>
+                    var found = IntPtr.Zero;
+                    for (uint pass = 0; pass <= 1 && found == IntPtr.Zero; pass++)
                     {
-                        for (uint i = 0; i <= 1; i++)
+                        var strict = pass == 0;
+                        foreach (ProcessThread thread in process.Threads)
                         {
-                            foreach (ProcessThread thread in process.Threads)
+                            if (found != IntPtr.Zero)
                             {
-                                if (GetMainWindowForProcess_Value != IntPtr.Zero)
+                                break;
+                            }
+
+                            EnumThreadWindows(thread.Id, (hWnd, lParam) =>
+                            {
+                                if (!IsWindowVisible(hWnd))
                                 {
-                                    break;
+                                    return true;
                                 }
 
-                                EnumThreadWindows(thread.Id, GetMainWindowForProcess_EnumWindows, i);
-                            }
+                                var style = GetWindowLong(hWnd, WindowLongIndex.Style);
+                                if (strict ? IsStrictCandidate(style) : (uint) style != 0)
+                                {
+                                    found = hWnd;
+                                    return false; // stop enumerating this thread's windows
+                                }
+
+                                return true;
+                            }, pass);
                         }
-                    });
-                    hMainWindow = GetMainWindowForProcess_Value;
-                    if (hMainWindow != IntPtr.Zero)
+                    }
+
+                    if (found != IntPtr.Zero)
                     {
-                        return hMainWindow;
+                        return found;
                     }
                 }
                 catch
@@ -396,7 +437,6 @@ namespace BorderlessGaming.Logic.Windows
             try
             {
                 // Failsafe
-                //process.Refresh();
                 return process.MainWindowHandle;
             }
             catch
@@ -406,90 +446,60 @@ namespace BorderlessGaming.Logic.Windows
             return IntPtr.Zero;
         }
 
+        /// <summary>
+        ///     Lists the top-level windows Borderless Gaming may offer: strict candidates first (in z-order), then the
+        ///     remaining loose candidates (in z-order).
+        ///     Performance phase 1: this replaces QueryProcessesWithWindows, which ran EnumWindows twice. The second
+        ///     pass listed every strict window a second time, so every normal window was processed twice per tick.
+        ///     One pass now produces the same windows in the same order, without the duplicates. Filtering (empty
+        ///     rectangle, already tracked, hidden process, duplicate) happens in ProcessWatcher.
+        /// </summary>
+        public static List<IntPtr> GetCandidateWindows()
+        {
+            var strict = new List<IntPtr>();
+            var looseOnly = new List<IntPtr>();
+            EnumWindows((hWnd, lParam) =>
+            {
+                if (IsWindowVisible(hWnd))
+                {
+                    var style = GetWindowLong(hWnd, WindowLongIndex.Style);
+                    if (IsStrictCandidate(style))
+                    {
+                        strict.Add(hWnd);
+                    }
+                    else if ((uint) style != 0)
+                    {
+                        looseOnly.Add(hWnd);
+                    }
+                }
+
+                return true;
+            }, 0);
+            strict.AddRange(looseOnly);
+            return strict;
+        }
+
+        public const uint SYNCHRONIZE = 0x00100000;
+        public const uint WAIT_OBJECT_0 = 0x00000000;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern SafeProcessHandle OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
 
         /// <summary>
-        ///     Query the windows
+        ///     OpenProcess, returning the handle as a SafeWaitHandle so it can be waited on (ProcessExitNotifier).
         /// </summary>
-        /// <param name="callback">
-        ///     A callback that's called when a new window is found. This way the functionality is the same as
-        ///     before
-        /// </param>
-        /// <param name="windowPtrSet">A set of current window ptrs</param>
-        public static void QueryProcessesWithWindows(Action<ProcessDetails> callback, List<IntPtr> windowPtrSet)
-        {
-            var ptrList = new List<IntPtr>();
+        [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "OpenProcess")]
+        public static extern SafeWaitHandle OpenProcessWaitHandle(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
 
-            bool Del(IntPtr hwnd, uint lParam)
-            {
-                return GetMainWindowForProcess_EnumWindows(ptrList, hwnd, lParam);
-            }
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern uint WaitForSingleObject(SafeProcessHandle hHandle, uint dwMilliseconds);
 
-            EnumWindows(Del, 0);
-            EnumWindows(Del, 1);
-            foreach (var ptr in ptrList)
-            {
-                if (GetWindowRect(ptr, out Rect rect))
-                {
-                    if (((Rectangle)rect).IsEmpty)
-                    {
-                        continue;
-                    }
-                    if (windowPtrSet.Contains(ptr))
-                    {
-                        continue;
-                    }
-                    uint processId;
-                    GetWindowThreadProcessId(ptr, out processId);
-                    callback(new ProcessDetails(Process.GetProcessById((int)processId), ptr)
-                    {
-                        Manageable = true
-                    });
-                }
-            }
-        }
-
-        private static bool GetMainWindowForProcess_EnumWindows(List<IntPtr> ptrList, IntPtr hWndEnumerated,
-            uint lParam)
-        {
-            var styleCurrentWindowStandard = GetWindowLong(hWndEnumerated, WindowLongIndex.Style);
-
-            switch (lParam)
-            {
-                case 0:
-                    if (IsWindowVisible(hWndEnumerated))
-                    {
-                        if
-                        (
-                            (styleCurrentWindowStandard & WindowStyleFlags.Caption) > 0
-                            && (
-                                (styleCurrentWindowStandard & WindowStyleFlags.Border) > 0
-                                || (styleCurrentWindowStandard & WindowStyleFlags.ThickFrame) > 0
-                            )
-                        )
-                        {
-                            ptrList.Add(hWndEnumerated);
-                        }
-                    }
-                    break;
-                case 1:
-                    if (IsWindowVisible(hWndEnumerated))
-                    {
-                        if ((uint)styleCurrentWindowStandard != 0)
-                        {
-                            ptrList.Add(hWndEnumerated);
-                        }
-                    }
-                    break;
-            }
-            return true;
-        }
-
+        // Performance phase 3: MuteProcess / UnMuteProcess used to call IsMuted and then SetApplicationMute, which
+        // built the whole Core Audio chain (device enumerator, endpoint, session manager, session walk) twice.
+        // ApplyMuteStates does it once and still only calls SetMute when the state differs.
         public static void UnMuteProcess(int pId)
         {
-            if (IsMuted(pId))
-            {
-                VolumeMixer.SetApplicationMute(pId, false);
-            }
+            VolumeMixer.ApplyMuteStates(new Dictionary<int, bool> {{pId, false}});
         }
 
         public static bool IsMuted(int pId)
@@ -501,10 +511,7 @@ namespace BorderlessGaming.Logic.Windows
 
         public static void MuteProcess(int pId)
         {
-            if (!IsMuted(pId))
-            {
-                VolumeMixer.SetApplicationMute(pId, true);
-            }
+            VolumeMixer.ApplyMuteStates(new Dictionary<int, bool> {{pId, true}});
         }
 
         /// <summary>
@@ -667,5 +674,9 @@ namespace BorderlessGaming.Logic.Windows
 
         [DllImport("user32.dll")]
        public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
     }
 }

@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using BorderlessGaming.Logic.Core;
@@ -160,7 +161,9 @@ namespace BorderlessGaming.Forms
 
         private void pauseAutomaticProcessingToolStripMenuItem_Click(object sender, EventArgs e)
         {
-            _watcher.AutoHandleFavorites = false;
+            // The menu item toggles its check mark (CheckOnClick). Before, clicking it again didn't resume
+            // automatic processing; now unchecking it does.
+            _watcher.AutoHandleFavorites = !toolStripPauseAutomaticProcessing.Checked;
         }
 
         private void toggleMouseCursorVisibilityToolStripMenuItem_Click(object sender, EventArgs e)
@@ -205,19 +208,40 @@ namespace BorderlessGaming.Forms
             await RefreshProcesses();
         }
 
-        private void HandleProcessChange(ProcessDetails process, bool remove)
+        private void HandleProcessChange(ProcessDetails process, ProcessChange change)
         {
             if (process == null)
             {
                 return;
             }
-            if (remove)
+            switch (change)
             {
-                this.PerformSafely(() => lstProcesses.Items.Remove(process));
-            }
-            else
-            {
-                this.PerformSafely(() => lstProcesses.Items.Add(process));
+                case ProcessChange.Removed:
+                    this.PerformSafely(() => lstProcesses.Items.Remove(process));
+                    break;
+                case ProcessChange.Added:
+                    this.PerformSafely(() => lstProcesses.Items.Add(process));
+                    break;
+                case ProcessChange.Updated:
+                    // The title changed. The list is sorted, so remove and re-add the same item to put it in the
+                    // right place with its new text, and keep it selected if it was.
+                    this.PerformSafely(() =>
+                    {
+                        var wasSelected = ReferenceEquals(lstProcesses.SelectedItem, process);
+                        if (!lstProcesses.Items.Contains(process))
+                        {
+                            return;
+                        }
+                        lstProcesses.BeginUpdate();
+                        lstProcesses.Items.Remove(process);
+                        lstProcesses.Items.Add(process);
+                        if (wasSelected)
+                        {
+                            lstProcesses.SelectedItem = process;
+                        }
+                        lstProcesses.EndUpdate();
+                    });
+                    break;
             }
             this.PerformSafely(() => statusLabel.Text = $@"{LanguageManager.Data("moreOptionsLabel")} {DateTime.Now}");
         }
@@ -1099,6 +1123,53 @@ fav.PositionX.ToString()), out int favPositionX);
         }
 
         /// <summary>
+        ///     Lets hotkey presses run one after another, in order, like they did when the handler blocked the UI
+        ///     thread, but without blocking it.
+        /// </summary>
+        private readonly SemaphoreSlim _hotkeyGate = new SemaphoreSlim(1, 1);
+
+        /// <summary>
+        ///     Win+F6: make the given window borderless, or restore it if it already is.
+        /// </summary>
+        private async void ToggleBorderlessForWindow(IntPtr hWnd)
+        {
+            await _hotkeyGate.WaitAsync();
+            try
+            {
+                // Figure out the process details based on the window handle
+                var pd = _watcher.FromHandle(hWnd);
+                if (pd == null)
+                {
+                    await _watcher.Refresh();
+                    pd = _watcher.FromHandle(hWnd);
+                    if (pd == null)
+                    {
+                        return;
+                    }
+                }
+                // If we have information about this process -and- we've already made it borderless, then reverse the process
+                if (pd.MadeBorderless)
+                {
+                    Manipulation.RestoreWindow(pd);
+                }
+                // Otherwise, this is a fresh request to remove the border from the current window
+                else
+                {
+                    await _watcher.RemoveBorder(pd);
+                }
+            }
+            catch (Exception)
+            {
+                // ignored, like the rest of the watcher code. (Before, an exception here surfaced as the WinForms
+                // unhandled-exception dialog, because it was thrown inside WndProc.)
+            }
+            finally
+            {
+                _hotkeyGate.Release();
+            }
+        }
+
+        /// <summary>
         ///     Catches the Hotkeys
         /// </summary>
         protected override void WndProc(ref Message m)
@@ -1117,27 +1188,10 @@ fav.PositionX.ToString()), out int favPositionX);
                     // Only if that window isn't Borderless Windows itself
                     if (hCurrentActiveWindow != Handle)
                     {
-                        // Figure out the process details based on the current window handle
-                        var pd = _watcher.FromHandle(hCurrentActiveWindow);
-                        if (pd == null)
-                        {
-                            Task.WaitAll(_watcher.Refresh());
-                            pd = _watcher.FromHandle(hCurrentActiveWindow);
-                            if (pd == null)
-                            {
-                                return;
-                            }
-                        }
-                        // If we have information about this process -and- we've already made it borderless, then reverse the process
-                        if (pd.MadeBorderless)
-                        {
-                            Manipulation.RestoreWindow(pd);
-                        }
-                        // Otherwise, this is a fresh request to remove the border from the current window
-                        else
-                        {
-                             _watcher.RemoveBorder(pd).GetAwaiter().GetResult();
-                        }
+                        // Performance phase 2: handled asynchronously. This used to block the UI thread
+                        // (Task.WaitAll / GetResult) while the watcher needed that same thread, which could freeze
+                        // the app for good.
+                        ToggleBorderlessForWindow(hCurrentActiveWindow);
                     }
 
                     return; // handled the message, do not call base WndProc for this message

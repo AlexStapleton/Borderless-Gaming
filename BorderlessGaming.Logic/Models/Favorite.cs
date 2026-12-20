@@ -117,6 +117,17 @@ namespace BorderlessGaming.Logic.Models
                    Type == FavoriteType.Regex && Regex.IsMatch(pd.WindowTitle, SearchText);
         }
 
+        /// <summary>
+        ///     Same test as Matches(ProcessDetails), for callers that already have the name and title (the
+        ///     foreground hook). Pass null for a value the favorite's type doesn't use: it isn't read.
+        /// </summary>
+        public bool Matches(string binaryName, string windowTitle)
+        {
+            return Type == FavoriteType.Process && binaryName == SearchText ||
+                   Type == FavoriteType.Title && windowTitle == SearchText ||
+                   Type == FavoriteType.Regex && Regex.IsMatch(windowTitle, SearchText);
+        }
+
         public static Favorite FromWindow(ProcessDetails pd)
         {
             return new Favorite {SearchText = pd.BinaryName};
