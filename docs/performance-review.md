@@ -1,4 +1,4 @@
-﻿# Borderless Gaming — CPU / performance review
+# Borderless Gaming — CPU / performance review
 
 _Date: 2026-12-19 · Scope: everything in `BorderlessGaming/` and `BorderlessGaming.Logic/` at commit `d6a541a` (v9.6.0) · Revision 2: see the [change log](#change-log) for what the second pass corrected_
 
