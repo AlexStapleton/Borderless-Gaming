@@ -397,7 +397,7 @@ unmodified code. It has **not been run**. Win32 behaviour can only be tested on 
 - **"Delay borderless" still blocks instead of delaying** on the *first* application (#4).
   Phase 1 only removes the per-tick repeat.
 - **Pause automatic processing still can't be undone.**
-- The foreground/mute hook (#7). It does get the title timeout for free.
+- The foreground/mute hook (#7). It does get the title timeout for free. _(Done in phase 3.)_
 
 ### Phase 1 test checklist
 
@@ -477,6 +477,69 @@ produces a test zip. Not run on Windows yet; see the
 5. **Pause automatic processing:** check it, start a favorite game, and it is *not* made
    borderless. Uncheck it, and it is made borderless within a tick.
 6. **Regression check:** repeat the Phase 1 checklist.
+
+## Phase 3 — implementation notes
+
+**Status: implemented, compiles, not yet run.** Both projects compile against the .NET
+Framework 4.8 reference assemblies with 0 errors and no new warnings. Not run on Windows yet;
+see the [Phase 3 test checklist](#phase-3-test-checklist).
+
+### What changed
+
+| Change | Files | Finding |
+|--------|-------|---------|
+| **The foreground hook returns immediately when no running favorite uses "Mute in background".** That's the usual case. Before, every focus change built a `ProcessDetails` (`GetProcessById` plus a title read) before checking | `Windows/ForegroundManager.cs` | #7 |
+| **The process name and title are read only when a favorite needs them.** The name is read only if some running mute favorite is a *Process* favorite; the title only if one is a *Title* or *Regex* favorite. The name comes from a small cache (one snapshot the first time a process comes to the foreground, then free while it runs) instead of `ProcessName` on a new `Process` object (one snapshot on **every** focus change). The title uses the phase 1 timeout read | `ForegroundManager.cs`, `Core/ProcessNameCache.cs` (`GetOrResolve`, `Clear`), `Models/Favorite.cs` (`Matches(name, title)`) | #7, #1 |
+| **The audio sessions are walked once per focus change.** `VolumeMixer.ApplyMuteStates` takes the wanted state for every process and sets it in a single pass over the sessions. Before, each favorite cost 1–3 full lookups (device enumerator, endpoint, session manager, session walk) | `Windows/Audio/VolumeMixer.cs`, `ForegroundManager.cs` | #7 |
+| The "Mute in background" menu item uses the same single pass (`Native.MuteProcess` / `UnMuteProcess` did 2 lookups each) | `Windows/Native.cs` | #7 |
+| **The watcher passes the cached process name to each new list entry** (`ProcessDetails.KnownBinaryName`). Before, the first `Favorite.Matches` call on a new entry read `ProcessName`, which cost one snapshot per new window | `Core/ProcessWatcher.cs`, `Models/ProcessDetails.cs` | #1 (follow-up) |
+
+### Decisions and behaviour changes
+
+1. **Same outcome, same order.** Favorites are checked in the same order with the same
+   matching rules. A matching favorite unmutes the foreground process; a non-matching one
+   mutes its own game. The wanted states go into a dictionary, so if two favorites disagree
+   about one process, the later favorite wins. The old code ran the calls one after another,
+   so the later call won there too.
+2. **The same audio rules.** Only the default playback device (multimedia role), and only the
+   first audio session of each process, are touched, as before. `SetMute` is called only when
+   the state actually differs, as before. A process with no audio session is skipped quietly.
+3. **No separate name lookup type.** `ForegroundManager` uses its own `ProcessNameCache`
+   instance; the watcher keeps its own. They run on different threads (UI vs. watcher), and
+   the cache isn't thread-safe, so each has one owner. This needed one small API
+   (`GetOrResolve`) rather than a second cache class.
+4. **Handles held by the foreground cache.** Like the watcher's cache, each name is held with
+   a `SYNCHRONIZE` handle so the PID can't be reused. The cache drops processes that exited on
+   each focus change. It's emptied when it reaches 64 entries, and whenever no "Mute in
+   background" favorite is running. A process that refuses even a `SYNCHRONIZE` handle (rare)
+   isn't cached, so it costs one snapshot each time it comes to the foreground, the same cost
+   as before.
+5. **No `Process` object for the foreground window.** The hook now matches on the name and
+   title directly (`Favorite.Matches(name, title)`), so it no longer calls `GetProcessById`.
+   One edge case changes: if the foreground process exits in the instant between the focus
+   change and the check, the old code gave up (GetProcessById threw). The new code also gives
+   up when it needs the name. With only *Title*/*Regex* favorites it goes on with an empty
+   title, which matches nothing, so the running games are muted. In practice that's what
+   should happen anyway, since that window isn't the game.
+6. **`Matches(ProcessDetails)` is unchanged** and still reads the name only for *Process*
+   favorites. The new overload copies its three lines rather than calling into it, because
+   building both values up front would cost a name lookup even for *Title* favorites.
+
+### Phase 3 test checklist
+
+1. **Mute in background:** set a favorite to "Mute in background" and start the game with
+   sound playing. Alt-Tab to another window: the game goes silent in the Windows volume
+   mixer. Alt-Tab back: the sound comes back. Try it with a *Process* favorite and with a
+   *Title* favorite.
+2. **Two favorites:** with two muted-in-background games running, focusing one mutes the
+   other.
+3. **Menu item:** toggling "Mute in background" from a favorite's context menu mutes and
+   unmutes a running game immediately, as before.
+4. **No favorites with the option:** focus changes should cost nothing. In Process Explorer,
+   Borderless Gaming's CPU should stay at about 0 while you switch windows quickly.
+5. **Handle count:** with a mute favorite running, switch between a dozen apps and close some
+   of them. Borderless Gaming's handle count should settle, not keep growing.
+6. **Regression check:** repeat the Phase 1 and Phase 2 checklists.
 
 ## Measurement plan
 

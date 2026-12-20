@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
 namespace BorderlessGaming.Logic.Windows.Audio
@@ -59,6 +60,86 @@ namespace BorderlessGaming.Logic.Windows.Audio
             var guid = Guid.Empty;
             volume.SetMute(mute, ref guid);
             Marshal.ReleaseComObject(volume);
+        }
+
+        /// <summary>
+        ///     Performance phase 3: sets the mute state of several processes with one walk of the audio sessions.
+        ///     Before, each mute or unmute cost two or three full lookups (IsMuted, then SetApplicationMute, which
+        ///     calls IsMuted again inside Native.Mute/UnMuteProcess), each one creating a device enumerator,
+        ///     activating the session manager and walking every session.
+        ///
+        ///     Same rules as the old lookup: only the default render (multimedia) device, and only the first session
+        ///     of each process. SetMute is only called when the current state differs, as before. A process with no
+        ///     audio session is skipped silently, as before.
+        /// </summary>
+        public static void ApplyMuteStates(IDictionary<int, bool> desired)
+        {
+            if (desired == null || desired.Count == 0)
+            {
+                return;
+            }
+
+            IMmDeviceEnumerator deviceEnumerator = null;
+            IMmDevice speakers = null;
+            IAudioSessionManager2 mgr = null;
+            IAudioSessionEnumerator sessionEnumerator = null;
+            try
+            {
+                deviceEnumerator = (IMmDeviceEnumerator) new MMDeviceEnumerator();
+                if (deviceEnumerator.GetDefaultAudioEndpoint(EDataFlow.ERender, ERole.EMultimedia, out speakers) != 0 ||
+                    speakers == null)
+                {
+                    return; // no output device
+                }
+
+                var iidIAudioSessionManager2 = typeof(IAudioSessionManager2).GUID;
+                if (speakers.Activate(ref iidIAudioSessionManager2, 0, IntPtr.Zero, out var o) != 0 || o == null)
+                {
+                    return;
+                }
+
+                mgr = (IAudioSessionManager2) o;
+                if (mgr.GetSessionEnumerator(out sessionEnumerator) != 0 || sessionEnumerator == null)
+                {
+                    return;
+                }
+
+                sessionEnumerator.GetCount(out var count);
+                var handled = new HashSet<int>();
+                for (var i = 0; i < count && handled.Count < desired.Count; i++)
+                {
+                    if (sessionEnumerator.GetSession(i, out var ctl) != 0 || ctl == null)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        ctl.GetProcessId(out var cpid);
+                        if (!desired.TryGetValue(cpid, out var mute) || !handled.Add(cpid))
+                        {
+                            continue; // not wanted, or not this process's first session
+                        }
+
+                        if (ctl is ISimpleAudioVolume volume && volume.GetMute(out var isMuted) == 0 && isMuted != mute)
+                        {
+                            var guid = Guid.Empty;
+                            volume.SetMute(mute, ref guid);
+                        }
+                    }
+                    finally
+                    {
+                        Marshal.ReleaseComObject(ctl);
+                    }
+                }
+            }
+            finally
+            {
+                if (sessionEnumerator != null) Marshal.ReleaseComObject(sessionEnumerator);
+                if (mgr != null) Marshal.ReleaseComObject(mgr);
+                if (speakers != null) Marshal.ReleaseComObject(speakers);
+                if (deviceEnumerator != null) Marshal.ReleaseComObject(deviceEnumerator);
+            }
         }
 
         private static ISimpleAudioVolume GetVolumeObject(int pid)

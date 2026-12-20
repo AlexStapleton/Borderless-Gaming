@@ -488,12 +488,12 @@ namespace BorderlessGaming.Logic.Windows
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern uint WaitForSingleObject(SafeProcessHandle hHandle, uint dwMilliseconds);
 
+        // Performance phase 3: MuteProcess / UnMuteProcess used to call IsMuted and then SetApplicationMute, which
+        // built the whole Core Audio chain (device enumerator, endpoint, session manager, session walk) twice.
+        // ApplyMuteStates does it once and still only calls SetMute when the state differs.
         public static void UnMuteProcess(int pId)
         {
-            if (IsMuted(pId))
-            {
-                VolumeMixer.SetApplicationMute(pId, false);
-            }
+            VolumeMixer.ApplyMuteStates(new Dictionary<int, bool> {{pId, false}});
         }
 
         public static bool IsMuted(int pId)
@@ -505,10 +505,7 @@ namespace BorderlessGaming.Logic.Windows
 
         public static void MuteProcess(int pId)
         {
-            if (!IsMuted(pId))
-            {
-                VolumeMixer.SetApplicationMute(pId, true);
-            }
+            VolumeMixer.ApplyMuteStates(new Dictionary<int, bool> {{pId, true}});
         }
 
         /// <summary>

@@ -480,7 +480,9 @@ namespace BorderlessGaming.Logic.Core
 
                     var pd = new ProcessDetails(Process.GetProcessById(pid), hWnd, title)
                     {
-                        Manageable = true
+                        Manageable = true,
+                        // Phase 3: reuse the cached name, so Favorite.Matches doesn't take a snapshot per new window.
+                        KnownBinaryName = name
                     };
 
                     lock (_sync)

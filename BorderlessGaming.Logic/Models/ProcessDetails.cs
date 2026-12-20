@@ -46,6 +46,13 @@ namespace BorderlessGaming.Logic.Models
         /// </summary>
         public Favorite AppliedFavorite;
 
+        /// <summary>
+        ///     The process name, if the creator already knows it (the watcher gets it from its ProcessNameCache).
+        ///     BinaryName returns it instead of reading Proc.ProcessName, which costs a full process snapshot on a
+        ///     Process object from GetProcessById. Both come from the same source, so the value is identical.
+        /// </summary>
+        public string KnownBinaryName;
+
         public ProcessDetails(Process p, IntPtr hWnd)
             : this(p, hWnd, null)
         {
@@ -133,7 +140,7 @@ namespace BorderlessGaming.Logic.Models
             {
                 try
                 {
-                    return NoAccess ? "<error>" : Proc.ProcessName;
+                    return NoAccess ? "<error>" : KnownBinaryName ?? Proc.ProcessName;
                 }
                 catch
                 {

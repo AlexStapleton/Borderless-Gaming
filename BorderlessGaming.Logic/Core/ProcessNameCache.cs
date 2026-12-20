@@ -24,7 +24,8 @@ namespace BorderlessGaming.Logic.Core
     ///     If a process refuses even a SYNCHRONIZE handle (rare; some protected processes), its name is still
     ///     resolved but only kept for the current pass.
     ///
-    ///     Not thread-safe: only used inside a ProcessWatcher pass, which is serialized.
+    ///     Not thread-safe. Each instance has one owner: the watcher's instance is only used inside a pass (passes
+    ///     are serialized); ForegroundManager's instance is only used on the UI thread (GetOrResolve).
     /// </summary>
     internal sealed class ProcessNameCache
     {
@@ -76,6 +77,68 @@ namespace BorderlessGaming.Logic.Core
                 return;
             }
 
+            ResolveUnknown(unknown);
+        }
+
+        /// <summary>
+        ///     Single-PID lookup for callers outside the watcher (the foreground hook, performance phase 3). Returns
+        ///     the cached name if the process is still alive, otherwise resolves it with one snapshot. Returns null
+        ///     if the name can't be resolved (for example, the process already exited).
+        ///
+        ///     Entries whose process exited are dropped on every call. The cache is also emptied when it grows past
+        ///     MaxLookupEntries, so it can't keep handles to an unbounded number of processes.
+        /// </summary>
+        public string GetOrResolve(int pid)
+        {
+            _passOnly.Clear();
+
+            var exited = new List<int>();
+            foreach (var entry in _entries)
+            {
+                if (Native.WaitForSingleObject(entry.Value.Handle, 0) == Native.WAIT_OBJECT_0)
+                {
+                    exited.Add(entry.Key);
+                }
+            }
+
+            foreach (var key in exited)
+            {
+                _entries[key].Handle.Dispose();
+                _entries.Remove(key);
+            }
+
+            if (_entries.TryGetValue(pid, out var cached))
+            {
+                return cached.Name;
+            }
+
+            if (_entries.Count >= MaxLookupEntries)
+            {
+                Clear();
+            }
+
+            ResolveUnknown(new List<int> {pid});
+            return GetName(pid);
+        }
+
+        /// <summary>
+        ///     Drops every cached name and closes every handle.
+        /// </summary>
+        public void Clear()
+        {
+            foreach (var entry in _entries.Values)
+            {
+                entry.Handle.Dispose();
+            }
+
+            _entries.Clear();
+            _passOnly.Clear();
+        }
+
+        private const int MaxLookupEntries = 64;
+
+        private void ResolveUnknown(List<int> unknown)
+        {
             // Open the handles BEFORE taking the snapshot. Once we hold a handle, the PID can't be reused, so the
             // name the snapshot reports for that PID belongs to the process the handle refers to.
             var handles = new Dictionary<int, SafeProcessHandle>();
