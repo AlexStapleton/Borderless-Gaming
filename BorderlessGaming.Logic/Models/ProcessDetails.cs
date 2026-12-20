@@ -28,6 +28,24 @@ namespace BorderlessGaming.Logic.Models
         // OpenProcess round trip that Process.HasExited makes on every call.
         private bool _hasExited;
 
+        /// <summary>
+        ///     The window this entry was created for. WindowHandle can later switch to another window of the same
+        ///     process if this one is destroyed; comparing the two tells the watcher whether a title change is the
+        ///     same window being renamed or a different window.
+        /// </summary>
+        public readonly IntPtr DiscoveredWindowHandle;
+
+        /// <summary>
+        ///     When this entry was created (used by "Delay borderless").
+        /// </summary>
+        public readonly DateTime DiscoveredAtUtc = DateTime.UtcNow;
+
+        /// <summary>
+        ///     The favorite the watcher applied to this window, if any, so it can be undone (taskbar, cursor) when the
+        ///     window closes even if its title no longer matches that favorite.
+        /// </summary>
+        public Favorite AppliedFavorite;
+
         public ProcessDetails(Process p, IntPtr hWnd)
             : this(p, hWnd, null)
         {
@@ -40,6 +58,7 @@ namespace BorderlessGaming.Logic.Models
         {
             Proc = p;
 
+            DiscoveredWindowHandle = hWnd;
             WindowHandle = hWnd;
             WindowTitle = windowTitle ?? Native.GetWindowTitle(WindowHandle);
 

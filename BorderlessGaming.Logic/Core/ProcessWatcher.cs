@@ -12,6 +12,20 @@ using BorderlessGaming.Logic.Windows;
 namespace BorderlessGaming.Logic.Core
 {
     /// <summary>
+    ///     What happened to a tracked window, as reported to the UI.
+    /// </summary>
+    public enum ProcessChange
+    {
+        Added,
+        Removed,
+
+        /// <summary>
+        ///     Still the same window, but its title changed (performance phase 2: was reported as Removed + Added).
+        /// </summary>
+        Updated
+    }
+
+    /// <summary>
     ///     Keeps the list of manageable windows up to date and applies favorites.
     ///
     ///     Threading (performance phase 1):
@@ -30,7 +44,13 @@ namespace BorderlessGaming.Logic.Core
         private readonly SemaphoreSlim _passGate = new SemaphoreSlim(1, 1);
         private readonly List<ProcessDetails> _processes = new List<ProcessDetails>();
         private readonly object _sync = new object();
-        private Action<ProcessDetails, bool> _callback;
+        /// <summary>
+        ///     How long "Delay borderless" waits after a window is first seen before applying its favorite.
+        /// </summary>
+        private static readonly TimeSpan DelayBorderlessPeriod = TimeSpan.FromSeconds(10);
+
+        private Action<ProcessDetails, ProcessChange> _callback;
+        private volatile bool _autoHandleFavorites;
         private CancellationTokenSource _watcherToken;
 
         public ProcessWatcher(Form form)
@@ -39,7 +59,14 @@ namespace BorderlessGaming.Logic.Core
             AutoHandleFavorites = true;
         }
 
-        public bool AutoHandleFavorites { get; set; }
+        /// <summary>
+        ///     False while "Pause automatic processing" is checked. Read by the watcher thread, set by the UI.
+        /// </summary>
+        public bool AutoHandleFavorites
+        {
+            get => _autoHandleFavorites;
+            set => _autoHandleFavorites = value;
+        }
 
         public ProcessDetails FromHandle(IntPtr hCurrentActiveWindow)
         {
@@ -72,7 +99,7 @@ namespace BorderlessGaming.Logic.Core
                     // would show up twice. Removing an item the list doesn't contain is harmless.
                     foreach (var pd in old)
                     {
-                        _callback?.Invoke(pd, true);
+                        _callback?.Invoke(pd, ProcessChange.Removed);
                     }
 
                     UpdateProcesses();
@@ -84,7 +111,7 @@ namespace BorderlessGaming.Logic.Core
             });
         }
 
-        public void Start(Action<ProcessDetails, bool> callback)
+        public void Start(Action<ProcessDetails, ProcessChange> callback)
         {
             _callback = callback;
             _watcherToken = new CancellationTokenSource();
@@ -164,7 +191,22 @@ namespace BorderlessGaming.Logic.Core
                             continue;
                         }
 
-                        await RemoveBorder(pd, favProcess).ConfigureAwait(false);
+                        // Performance phase 2: "Delay borderless" used to block a thread for 10 seconds inside
+                        // RemoveBorder (Wait on a task that was never started), stalling the whole loop. Now the
+                        // window simply isn't handled until 10 seconds after it was first seen; until then it's
+                        // retried on each tick. (Applies 10-13 s after the window appears, 10-20 s with slow
+                        // window detection, instead of exactly 10 s.)
+                        if (favProcess.DelayBorderless &&
+                            DateTime.UtcNow - pd.DiscoveredAtUtc < DelayBorderlessPeriod)
+                        {
+                            continue;
+                        }
+
+                        await RemoveBorder(pd, favProcess, true).ConfigureAwait(false);
+
+                        // Remember which favorite was applied, so it can be undone when the window closes even
+                        // if the window's title no longer matches a Title/Regex favorite by then.
+                        pd.AppliedFavorite = favProcess;
                     }
                 }
                 catch
@@ -190,9 +232,9 @@ namespace BorderlessGaming.Logic.Core
         {
             if (favDetails != null && favDetails.DelayBorderless && overrideTimeout == false)
             {
-                //Wait 10 seconds before removing the border.
-                var task = new Task(async () => await RemoveBorder(pd, favDetails, true));
-                task.Wait(TimeSpan.FromSeconds(10));
+                // Wait 10 seconds before removing the border. (Was Wait() on a task that was never started,
+                // which blocked the calling thread for 10 seconds; now it waits without blocking.)
+                await Task.Delay(DelayBorderlessPeriod);
             }
 
             // If a Favorite screen exists, use the Rect from that, instead
@@ -213,9 +255,9 @@ namespace BorderlessGaming.Logic.Core
         {
             if (favDetails != null && favDetails.DelayBorderless && overrideTimeout == false)
             {
-                //Wait 10 seconds before removing the border.
-                var task = new Task(async () => await RemoveBorder_ToSpecificScreen(hWnd, screen, favDetails, true));
-                task.Wait(TimeSpan.FromSeconds(10));
+                // Wait 10 seconds before removing the border. (Was Wait() on a task that was never started,
+                // which blocked the calling thread for 10 seconds; now it waits without blocking.)
+                await Task.Delay(DelayBorderlessPeriod);
             }
 
             var pd = FromHandle(hWnd);
@@ -230,9 +272,9 @@ namespace BorderlessGaming.Logic.Core
         {
             if (favDetails != null && favDetails.DelayBorderless && overrideTimeout == false)
             {
-                //Wait 10 seconds before removing the border.
-                var task = new Task(async () => await RemoveBorder_ToSpecificRect(hWnd, targetFrame, favDetails, true));
-                task.Wait(TimeSpan.FromSeconds(10));
+                // Wait 10 seconds before removing the border. (Was Wait() on a task that was never started,
+                // which blocked the calling thread for 10 seconds; now it waits without blocking.)
+                await Task.Delay(DelayBorderlessPeriod);
             }
             var pd = FromHandle(hWnd);
             await Manipulation.MakeWindowBorderless(pd, _form, hWnd, targetFrame, favDetails ?? Favorite.FromWindow(pd));
@@ -248,7 +290,7 @@ namespace BorderlessGaming.Logic.Core
             // some stuff to Windows.
             foreach (var fav in Config.Instance.Favorites)
             {
-                if (fav.Matches(pd))
+                if (fav.Matches(pd) || ReferenceEquals(fav, pd.AppliedFavorite))
                 {
                     fav.IsRunning = false;
                     if (fav.HideWindowsTaskbar)
@@ -263,32 +305,55 @@ namespace BorderlessGaming.Logic.Core
             }
         }
 
-        /// <summary>
-        ///     Should a tracked window be dropped from the list?
-        ///     Same rules as before (process exited, or title changed), with two deliberate differences:
-        ///     - If the window doesn't answer the title request (hung or slow), it is kept. Before, the read blocked a
-        ///       thread forever, then the window was dropped and re-added, and re-adding blocked the watcher itself.
-        ///     - A window that no longer exists is always dropped. Before, it was kept if its title had been empty.
-        /// </summary>
-        private static bool ShouldPrune(ProcessDetails process)
+        private enum TrackedWindowState
         {
+            Unchanged,
+            Gone,
+            TitleChanged
+        }
+
+        /// <summary>
+        ///     What happened to a tracked window since the last pass.
+        ///     - Gone: the process exited, the window no longer exists, or the entry had switched to a different
+        ///       window of the same process and that window has a different title (treated as a new window, as
+        ///       before).
+        ///     - TitleChanged (performance phase 2): same window, new title. Before, this was treated as Gone and
+        ///       the window was rediscovered as a new entry, which re-ran the whole borderless routine for
+        ///       favorites and, with "Hide Windows taskbar", showed and re-hid the taskbar (broadcasting a
+        ///       settings change to every window) on every tick for games that show FPS or levels in their title.
+        ///     - A window that doesn't answer the title request (hung or slow) is Unchanged (phase 1).
+        /// </summary>
+        private static TrackedWindowState CheckTrackedWindow(ProcessDetails process, out string newTitle)
+        {
+            newTitle = null;
             if (process.ProcessHasExited)
             {
-                return true;
+                return TrackedWindowState.Gone;
             }
 
             if (process.NoAccess)
             {
-                return false;
+                return TrackedWindowState.Unchanged;
             }
 
             var hWnd = process.WindowHandle;
             if (!Native.TryGetWindowTitle(hWnd, out var currentTitle))
             {
-                return !Native.IsWindow(hWnd);
+                return Native.IsWindow(hWnd) ? TrackedWindowState.Unchanged : TrackedWindowState.Gone;
             }
 
-            return process.WindowTitle != currentTitle;
+            if (process.WindowTitle == currentTitle)
+            {
+                return TrackedWindowState.Unchanged;
+            }
+
+            if (hWnd != process.DiscoveredWindowHandle)
+            {
+                return TrackedWindowState.Gone;
+            }
+
+            newTitle = currentTitle;
+            return TrackedWindowState.TitleChanged;
         }
 
         /// <summary>
@@ -309,9 +374,23 @@ namespace BorderlessGaming.Logic.Core
                 }
             }
 
-            // 1. Prune. (Was a FindIndex per window, with each comparison calling the WindowHandle getter, i.e.
-            //    OpenProcess + IsWindow: O(n²) kernel calls. Removal is now by reference.)
-            var removed = _processes.Where(ShouldPrune).ToList();
+            // 1. Prune and update titles. (Was a FindIndex per window, with each comparison calling the WindowHandle
+            //    getter, i.e. OpenProcess + IsWindow: O(n²) kernel calls. Removal is now by reference.)
+            var removed = new List<ProcessDetails>();
+            foreach (var process in _processes)
+            {
+                switch (CheckTrackedWindow(process, out var newTitle))
+                {
+                    case TrackedWindowState.Gone:
+                        removed.Add(process);
+                        break;
+                    case TrackedWindowState.TitleChanged:
+                        process.WindowTitle = newTitle;
+                        _callback?.Invoke(process, ProcessChange.Updated);
+                        break;
+                }
+            }
+
             if (removed.Count > 0)
             {
                 lock (_sync)
@@ -328,7 +407,7 @@ namespace BorderlessGaming.Logic.Core
                     {
                         HandlePrunedProcess(process);
                     }
-                    _callback?.Invoke(process, true);
+                    _callback?.Invoke(process, ProcessChange.Removed);
                 }
             }
 
@@ -411,13 +490,13 @@ namespace BorderlessGaming.Logic.Core
                     trackedHandles.Add(hWnd);
                     trackedPids.Add(pid);
                     trackedTitles.Add(pd.WindowTitle);
-                    _callback?.Invoke(pd, false);
+                    _callback?.Invoke(pd, ProcessChange.Added);
                 }
                 catch (Exception)
                 {
                     // For example, the process exited between enumeration and GetProcessById. (That exception used
                     // to escape the pass.)
-                    _callback?.Invoke(null, false);
+                    _callback?.Invoke(null, ProcessChange.Added);
                 }
             }
         }

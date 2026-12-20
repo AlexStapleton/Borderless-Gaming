@@ -179,8 +179,11 @@ general use. These could be an optional later step, after testing against real f
 **Evidence:** `ProcessWatcher.cs:72-77` calls `RemoveBorder` for every match on every tick:
 - If the favorite has **Delay borderless** turned on, `new Task(...).Wait(10s)` waits on a
   task that is **never started**, so it always times out. It blocks a thread-pool thread for
-  10 s **on every tick, before** the "already done" check runs. Then it removes the border
-  without any delay (`ProcessWatcher.cs:95-100`, also `118-123` and `135-139`).
+  10 s **on every tick, before** the "already done" check runs. The intended delayed call never
+  runs. Instead, the border is removed right after the timeout, so users still see a 10 s
+  delay, but it comes from blocking a thread, and it repeats on every tick
+  (`ProcessWatcher.cs:95-100`, also `118-123` and `135-139`). _(Wording corrected in phase 2:
+  earlier revisions said it applied "without any delay".)_
 - The "already done" guard inside `MakeWindowBorderless` (`Manipulation.cs:47-53`) runs only
   *after* `NeedsDelay` (2× `GetClassName`) and costs another `StartTaskAndWait` round trip.
 - Once `MadeBorderlessAttempts > 3`, the code never re-applies for that window, even if the
@@ -302,7 +305,7 @@ event.
 3. **Thread-unsafe `List<ProcessDetails>`.** `Refresh()` clears and refills `Processes` from
    the UI thread while `Watch` is iterating it on a pool thread. `_updateLock` is declared and
    never used. Exceptions this causes are swallowed by `catch { }`.
-4. **"Delay borderless" doesn't delay; it blocks.** See #4.
+4. **"Delay borderless" delays by blocking a thread**, and repeats that on every tick. See #4.
 5. **Pause automatic processing can't be undone** without restarting the app
    (`MainWindow.cs:161-164`).
 6. **Static shared state in `GetMainWindowForProcess`.** `GetMainWindowForProcess_Value` is
@@ -413,6 +416,67 @@ Run on Windows, with Borderless Gaming built from this branch:
 5. **CPU:** compare idle CPU % (minimized to tray, game and browser running) with the
    previous version over 5 minutes.
 6. **Slow window detection on:** repeat 1 and 2.
+
+## Phase 2 — implementation notes
+
+**Status: implemented, compiles, not yet run.** Both projects compile against the .NET
+Framework 4.8 reference assemblies with 0 errors and no new warnings. The Windows CI build
+produces a test zip. Not run on Windows yet; see the
+[Phase 2 test checklist](#phase-2-test-checklist).
+
+### What changed
+
+| Change | Files | Finding |
+|--------|-------|---------|
+| **A title change updates the entry in place.** The watcher reports `ProcessChange.Updated`, and the UI re-sorts that one item and keeps it selected. The borderless state, the taskbar and the cursor are left alone. Before, the entry was removed and re-created, which re-ran the borderless routine and toggled the taskbar on every tick | `Core/ProcessWatcher.cs` (`CheckTrackedWindow`, `ProcessChange`), `Forms/MainWindow.cs` (`HandleProcessChange`) | #2 |
+| The watcher remembers which favorite it applied (`ProcessDetails.AppliedFavorite`). When the window closes, that favorite's taskbar and cursor changes are undone even if the title no longer matches a *Title*/*Regex* favorite | `ProcessWatcher.cs` (`HandlePrunedProcess`), `Models/ProcessDetails.cs` | #2 |
+| **Win+F6 no longer blocks the UI thread.** It runs asynchronously, and presses are queued in order. Fixes both freezes: a window not in the list, and Unreal/GameMaker windows | `Forms/MainWindow.cs` (`ToggleBorderlessForWindow`, `WndProc`) | Correctness 1, 2 |
+| **"Delay borderless" no longer blocks.** The watcher applies such a favorite once the window has been known for 10 s, and skips it on earlier ticks. The `RemoveBorder*` methods use `await Task.Delay` instead of `Wait()` on a task that was never started | `ProcessWatcher.cs` (`ApplyFavorites`, `RemoveBorder*`) | #4, correctness 4 |
+| **"Pause automatic processing" can be undone.** Unchecking the menu item resumes automatic processing. The flag is `volatile`, because the UI sets it and the watcher thread reads it | `Forms/MainWindow.cs`, `ProcessWatcher.cs` | Correctness 5 |
+
+### Decisions and behaviour changes
+
+1. **"Same window" means the original window handle still exists.** A title change counts as
+   an update only if `WindowHandle` is still the handle the entry was created for. If the
+   original window was destroyed and the entry had switched to another window of the same
+   process (the existing self-healing in `ProcessDetails.WindowHandle`), a title change is
+   treated as a new window, as before. That avoids carrying the "already borderless" state
+   over to a window that never had its border removed.
+2. **The timing of "Delay borderless" changes slightly.** It's now measured from when the
+   window was first seen, and checked on each tick: the favorite applies **10–13 s** after
+   the window appears (10–20 s with slow window detection) instead of exactly 10 s. In
+   exchange, the loop no longer stalls for 10 s, so other favorites and list updates keep
+   running during the delay. A **Full application refresh** restarts the 10 s for windows
+   that haven't been made borderless yet.
+3. **The UI keeps the item selected across a title change.** Before, the selection was lost
+   because the item was removed. The list is sorted, so the item is removed and re-added
+   rather than replaced in place, which keeps it in sorted order.
+4. **Window title favorites:** a window that matched a *Title* favorite and was then renamed
+   stays borderless, with its taskbar and cursor settings, until it closes. Before, the
+   rename showed the taskbar and cursor again while the border stayed removed. A window that
+   is renamed *to* a favorite's title is picked up on the next tick, as before.
+5. **Hotkey errors are swallowed.** Before, an exception in the hotkey handler surfaced as
+   the WinForms unhandled-exception dialog, because it was thrown inside `WndProc`. Now it's
+   ignored, like the rest of the watcher code.
+6. **Version stays 9.7.0.** Nothing has been released, so the Phase 2 build is still 9.7.0.
+   Each CI zip is named with its commit (`BorderlessGaming-9.7.0-<commit>`), so builds can be
+   told apart.
+
+### Phase 2 test checklist
+
+1. **Title-change game:** add a favorite (ideally with "Hide Windows taskbar") for a game or
+   test app whose title changes every second. The window should stay borderless, the
+   taskbar should stay hidden without flickering, and the list entry should update its text
+   in place. When the game closes, the taskbar should come back.
+2. **Win+F6 on a window that isn't listed** (for example Chrome): the app should not freeze.
+   For a hidden program, nothing happens, as before.
+3. **Win+F6 on an Unreal or GameMaker game:** the border is removed after about 4 s and the
+   app stays responsive. Pressing Win+F6 again restores it.
+4. **Delay borderless:** a favorite with this option applies about 10–13 s after the game
+   window appears. Other windows keep updating in the list meanwhile.
+5. **Pause automatic processing:** check it, start a favorite game, and it is *not* made
+   borderless. Uncheck it, and it is made borderless within a tick.
+6. **Regression check:** repeat the Phase 1 checklist.
 
 ## Measurement plan
 
